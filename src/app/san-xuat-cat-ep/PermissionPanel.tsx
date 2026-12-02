@@ -1,0 +1,391 @@
+import { authenticatedFetch } from '@/lib/authenticated-fetch';
+import { useEffect, useState } from 'react';
+import {
+  ActivityIndicator,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+
+type PermissionAction = 'add' | 'edit' | 'delete' | 'delete_old';
+type PermissionResource = 'lenh-san-xuat' | 'layout-tong-btp';
+type PermissionUser = {
+  username: string;
+  isAdmin: boolean;
+  actions: PermissionAction[];
+};
+
+const RESOURCE_OPTIONS: { key: PermissionResource; label: string }[] = [
+  { key: 'lenh-san-xuat', label: 'Lệnh sản xuất' },
+  { key: 'layout-tong-btp', label: 'Layout tổng BTP' },
+];
+
+const ACTION_OPTIONS: Record<
+  PermissionResource,
+  { key: PermissionAction; label: string; description: string }[]
+> = {
+  'lenh-san-xuat': [
+    { key: 'add', label: 'Quét / thêm', description: 'Lưu mã QR vào lệnh sản xuất' },
+    { key: 'edit', label: 'Sửa', description: 'Dành cho chức năng sửa dữ liệu khi được triển khai' },
+    { key: 'delete', label: 'Xóa tháng này', description: 'Xóa phiếu được tạo trong tháng hiện tại' },
+    {
+      key: 'delete_old',
+      label: 'Xóa tháng cũ',
+      description: 'Chỉ xóa phiếu từ tháng trước; không cấp quyền xóa trong tháng này',
+    },
+  ],
+  'layout-tong-btp': [
+    { key: 'add', label: 'Quét vào Layout', description: 'Chuyển phiếu chờ vào tồn kho BTP' },
+    { key: 'edit', label: 'Lưu đơn kế hoạch', description: 'Thay thế danh sách đơn kế hoạch' },
+    { key: 'delete', label: 'Xóa tồn / đơn', description: 'Xóa tồn kho hoặc danh sách đơn kế hoạch' },
+  ],
+};
+
+export default function PermissionPanel() {
+  const [users, setUsers] = useState<PermissionUser[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [savingUsername, setSavingUsername] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [resource, setResource] = useState<PermissionResource>('lenh-san-xuat');
+
+  useEffect(() => {
+    let active = true;
+    authenticatedFetch(`/api/admin/permissions?resource=${resource}`, { cache: 'no-store' })
+      .then(async (response) => {
+        const data = await response.json();
+        if (!active) return;
+        if (!response.ok) {
+          setError(data.error || 'Không tải được danh sách phân quyền');
+          return;
+        }
+        setUsers(Array.isArray(data.users) ? data.users : []);
+      })
+      .catch(() => {
+        if (active) setError('Lỗi kết nối khi tải danh sách phân quyền');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [resource]);
+
+  const toggleAction = (username: string, action: PermissionAction) => {
+    setUsers((current) =>
+      current.map((user) => {
+        if (user.username !== username || user.isAdmin) return user;
+        const actions = user.actions.includes(action)
+          ? user.actions.filter((item) => item !== action)
+          : [...user.actions, action];
+        return { ...user, actions };
+      })
+    );
+    setNotice('');
+  };
+
+  const saveUser = async (user: PermissionUser) => {
+    setSavingUsername(user.username);
+    setError('');
+    setNotice('');
+    try {
+      const response = await authenticatedFetch('/api/admin/permissions', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: user.username,
+          resource,
+          actions: user.actions,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        setError(data.error || `Không lưu được quyền của ${user.username}`);
+        return;
+      }
+      setNotice(`Đã lưu quyền cho tài khoản ${user.username}`);
+    } catch {
+      setError(`Lỗi kết nối khi lưu quyền cho ${user.username}`);
+    } finally {
+      setSavingUsername(null);
+    }
+  };
+
+  return (
+    <View style={styles.container}>
+      <View style={styles.intro}>
+        <Text style={styles.title}>
+          Phân quyền {resource === 'lenh-san-xuat' ? 'lệnh sản xuất' : 'Layout tổng BTP'}
+        </Text>
+        <Text style={styles.description}>
+          Người dùng chỉ thực hiện được thao tác được chọn; Admin có toàn quyền.
+        </Text>
+      </View>
+
+      <View style={styles.resourceTabs}>
+        {RESOURCE_OPTIONS.map((option) => (
+          <Pressable
+            key={option.key}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: resource === option.key }}
+            disabled={savingUsername !== null}
+            onPress={() => {
+              if (resource === option.key) return;
+              setLoading(true);
+              setUsers([]);
+              setError('');
+              setNotice('');
+              setResource(option.key);
+            }}
+            style={[
+              styles.resourceTab,
+              resource === option.key && styles.resourceTabActive,
+              savingUsername !== null && styles.resourceTabDisabled,
+            ]}
+          >
+            <Text
+              style={[
+                styles.resourceTabText,
+                resource === option.key && styles.resourceTabTextActive,
+              ]}
+            >
+              {option.label}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
+
+      {error ? <Text style={styles.error}>{error}</Text> : null}
+      {notice ? <Text style={styles.notice}>{notice}</Text> : null}
+
+      {loading ? (
+        <ActivityIndicator size="large" color="#2563eb" />
+      ) : users.length === 0 ? (
+        <Text style={styles.empty}>Chưa có tài khoản thuộc bộ phận Sản Xuất - Cắt ép.</Text>
+      ) : (
+        <ScrollView contentContainerStyle={styles.userList}>
+          {users.map((user) => (
+            <View key={user.username} style={styles.userCard}>
+              <View style={styles.userHeader}>
+                <View style={styles.userIdentity}>
+                  <Text style={styles.username}>{user.username}</Text>
+                  <Text style={user.isAdmin ? styles.adminBadge : styles.userBadge}>
+                    {user.isAdmin ? 'ADMIN · TOÀN QUYỀN' : 'TÀI KHOẢN'}
+                  </Text>
+                </View>
+                {!user.isAdmin && (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={savingUsername !== null}
+                    onPress={() => saveUser(user)}
+                    style={({ pressed }) => [
+                      styles.saveButton,
+                      (pressed || savingUsername === user.username) && styles.buttonPressed,
+                    ]}
+                  >
+                    <Text style={styles.saveButtonText}>
+                      {savingUsername === user.username ? 'Đang lưu...' : 'Lưu quyền'}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+
+              {user.isAdmin ? (
+                <Text style={styles.adminNote}>Admin mặc định có tất cả quyền, không thể chỉnh sửa.</Text>
+              ) : (
+                <View style={styles.actionList}>
+                  {ACTION_OPTIONS[resource].map((option) => {
+                    const selected = user.actions.includes(option.key);
+                    return (
+                      <Pressable
+                        key={option.key}
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked: selected }}
+                        onPress={() => toggleAction(user.username, option.key)}
+                        style={styles.actionItem}
+                      >
+                        <View style={[styles.checkbox, selected && styles.checkboxSelected]}>
+                          {selected ? <Text style={styles.checkmark}>✓</Text> : null}
+                        </View>
+                        <View style={styles.actionCopy}>
+                          <Text style={styles.actionLabel}>{option.label}</Text>
+                          <Text style={styles.actionDescription}>{option.description}</Text>
+                        </View>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+            </View>
+          ))}
+        </ScrollView>
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    gap: 14,
+  },
+  intro: {
+    gap: 5,
+  },
+  title: {
+    color: '#0f172a',
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  description: {
+    color: '#64748b',
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  resourceTabs: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  resourceTab: {
+    minHeight: 38,
+    justifyContent: 'center',
+    paddingHorizontal: 13,
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    borderRadius: 9,
+    backgroundColor: '#ffffff',
+  },
+  resourceTabActive: {
+    borderColor: '#2563eb',
+    backgroundColor: '#eff6ff',
+  },
+  resourceTabDisabled: {
+    opacity: 0.6,
+  },
+  resourceTabText: {
+    color: '#475569',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  resourceTabTextActive: {
+    color: '#1d4ed8',
+    fontWeight: '700',
+  },
+  error: {
+    color: '#991b1b',
+    backgroundColor: '#fee2e2',
+    borderRadius: 8,
+    padding: 10,
+  },
+  notice: {
+    color: '#166534',
+    backgroundColor: '#dcfce7',
+    borderRadius: 8,
+    padding: 10,
+  },
+  empty: {
+    color: '#64748b',
+    paddingVertical: 20,
+  },
+  userList: {
+    gap: 10,
+    paddingBottom: 16,
+  },
+  userCard: {
+    gap: 12,
+    padding: 14,
+    backgroundColor: '#ffffff',
+    borderColor: '#e2e8f0',
+    borderWidth: 1,
+    borderRadius: 12,
+  },
+  userHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 10,
+  },
+  userIdentity: {
+    flex: 1,
+    gap: 4,
+  },
+  username: {
+    color: '#0f172a',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  adminBadge: {
+    color: '#7c2d12',
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  userBadge: {
+    color: '#64748b',
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  saveButton: {
+    minHeight: 36,
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+    backgroundColor: '#2563eb',
+    borderRadius: 8,
+  },
+  saveButtonText: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  buttonPressed: {
+    opacity: 0.7,
+  },
+  adminNote: {
+    color: '#475569',
+    fontSize: 12,
+  },
+  actionList: {
+    gap: 5,
+  },
+  actionItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 6,
+  },
+  checkbox: {
+    width: 20,
+    height: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: '#94a3b8',
+    borderRadius: 5,
+    backgroundColor: '#ffffff',
+  },
+  checkboxSelected: {
+    borderColor: '#2563eb',
+    backgroundColor: '#2563eb',
+  },
+  checkmark: {
+    color: '#ffffff',
+    fontSize: 14,
+    fontWeight: '700',
+    lineHeight: 17,
+  },
+  actionCopy: {
+    flex: 1,
+    gap: 2,
+  },
+  actionLabel: {
+    color: '#0f172a',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  actionDescription: {
+    color: '#64748b',
+    fontSize: 11,
+  },
+});
