@@ -102,6 +102,238 @@ export const db = {
   },
 };
 
+const LAYOUT_BUNDLE_CACHE_VERSION = 4;
+
+export function getLayoutBundleCacheRebuildStatements(): DbStatement[] {
+  return [
+    { sql: 'DELETE FROM layout_tong_btp_bundle_summary' },
+    { sql: 'DELETE FROM layout_tong_btp_bundle_components' },
+    {
+      sql: `
+        WITH sublist_components AS (
+          SELECT
+            LOWER(TRIM(masp)) AS masp_key,
+            LOWER(TRIM(maday)) AS maday_key,
+            MIN(TRIM(masp)) AS masp,
+            MIN(TRIM(maday)) AS maday,
+            COALESCE(MIN(NULLIF(TRIM(tensanpham), '')), '') AS tensanpham
+          FROM sublist
+          WHERE TRIM(masp) <> '' AND TRIM(maday) <> ''
+          GROUP BY LOWER(TRIM(masp)), LOWER(TRIM(maday))
+        ),
+        inventory AS (
+          SELECT
+            LOWER(TRIM(maday)) AS maday_key,
+            SUM(CASE WHEN location = 'Sản phẩm lỗi' THEN 0 ELSE quantity END) AS quantity,
+            SUM(CASE WHEN location = 'Layout BTP' THEN quantity ELSE 0 END) AS layout_quantity,
+            SUM(CASE WHEN location = 'Tồn kho không có kế hoạch' THEN quantity ELSE 0 END) AS unplanned_quantity,
+            SUM(CASE WHEN location = 'Sản phẩm lỗi' THEN quantity ELSE 0 END) AS defective_quantity
+          FROM layout_tong_btp_inventory
+          GROUP BY LOWER(TRIM(maday))
+        ),
+        btp_hq AS (
+          SELECT LOWER(TRIM(maday)) AS maday_key, SUM(quantity) AS quantity
+          FROM layout_tong_btp_hq
+          GROUP BY LOWER(TRIM(maday))
+        ),
+        pending AS (
+          SELECT
+            LOWER(TRIM(substr(qr_code, 1, instr(qr_code, '/') - 1))) AS maday_key,
+            SUM(quantity) AS quantity
+          FROM phieu_lenh_chua_san_xuat
+          WHERE instr(qr_code, '/') > 0
+          GROUP BY LOWER(TRIM(substr(qr_code, 1, instr(qr_code, '/') - 1)))
+        )
+        INSERT INTO layout_tong_btp_bundle_components
+          (
+            scope, masp_key, maday_key, masp, maday, tensanpham, quantity,
+            layout_quantity, hq_quantity, unplanned_quantity, defective_quantity,
+            pending_quantity
+          )
+        SELECT
+          'inventory', c.masp_key, c.maday_key, c.masp, c.maday, c.tensanpham,
+          COALESCE(i.quantity, 0) + COALESCE(h.quantity, 0),
+          COALESCE(i.layout_quantity, 0),
+          COALESCE(h.quantity, 0),
+          COALESCE(i.unplanned_quantity, 0),
+          COALESCE(i.defective_quantity, 0),
+          0
+        FROM sublist_components c
+        LEFT JOIN inventory i ON i.maday_key = c.maday_key
+        LEFT JOIN btp_hq h ON h.maday_key = c.maday_key
+        UNION ALL
+        SELECT
+          'total', c.masp_key, c.maday_key, c.masp, c.maday, c.tensanpham,
+          COALESCE(i.quantity, 0) + COALESCE(p.quantity, 0),
+          COALESCE(i.layout_quantity, 0),
+          0,
+          COALESCE(i.unplanned_quantity, 0),
+          COALESCE(i.defective_quantity, 0),
+          COALESCE(p.quantity, 0)
+        FROM sublist_components c
+        LEFT JOIN inventory i ON i.maday_key = c.maday_key
+        LEFT JOIN pending p ON p.maday_key = c.maday_key
+      `,
+    },
+    {
+      sql: `
+        INSERT INTO layout_tong_btp_bundle_summary
+          (scope, masp_key, masp, tensanpham, bundle_count, has_stock)
+        SELECT
+          scope,
+          masp_key,
+          MIN(masp),
+          MIN(tensanpham),
+          MIN(quantity),
+          MAX(CASE WHEN quantity > 0 OR defective_quantity > 0 THEN 1 ELSE 0 END)
+        FROM layout_tong_btp_bundle_components
+        GROUP BY scope, masp_key
+      `,
+    },
+    {
+      sql: `
+        INSERT INTO layout_tong_btp_cache_meta (cache_name, version, valid)
+        VALUES ('bundle-stats', ?, 1)
+        ON CONFLICT(cache_name) DO UPDATE SET
+          version = excluded.version,
+          valid = 1
+      `,
+      args: [LAYOUT_BUNDLE_CACHE_VERSION],
+    },
+  ];
+}
+
+export function getLayoutBundleCacheRefreshStatements(maday: string): DbStatement[] {
+  const madayKey = String(maday || '').trim().toLowerCase();
+  if (!madayKey) return [];
+
+  return [
+    {
+      sql: `
+        UPDATE layout_tong_btp_bundle_components
+        SET
+          layout_quantity = (
+            SELECT COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_inventory
+            WHERE LOWER(TRIM(maday)) = ? AND location = 'Layout BTP'
+          ),
+          unplanned_quantity = (
+            SELECT COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_inventory
+            WHERE LOWER(TRIM(maday)) = ? AND location = 'Tồn kho không có kế hoạch'
+          ),
+          defective_quantity = (
+            SELECT COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_inventory
+            WHERE LOWER(TRIM(maday)) = ? AND location = 'Sản phẩm lỗi'
+          ),
+          hq_quantity = (
+            SELECT COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_hq
+            WHERE LOWER(TRIM(maday)) = ?
+          ),
+          quantity = (
+            SELECT COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_inventory
+            WHERE LOWER(TRIM(maday)) = ? AND location <> 'Sản phẩm lỗi'
+          ) + (
+            SELECT COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_hq
+            WHERE LOWER(TRIM(maday)) = ?
+          ),
+          pending_quantity = 0
+        WHERE scope = 'inventory' AND maday_key = ?
+      `,
+      args: [madayKey, madayKey, madayKey, madayKey, madayKey, madayKey, madayKey],
+    },
+    {
+      sql: `
+        UPDATE layout_tong_btp_bundle_components
+        SET
+          layout_quantity = (
+            SELECT COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_inventory
+            WHERE LOWER(TRIM(maday)) = ? AND location = 'Layout BTP'
+          ),
+          unplanned_quantity = (
+            SELECT COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_inventory
+            WHERE LOWER(TRIM(maday)) = ? AND location = 'Tồn kho không có kế hoạch'
+          ),
+          defective_quantity = (
+            SELECT COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_inventory
+            WHERE LOWER(TRIM(maday)) = ? AND location = 'Sản phẩm lỗi'
+          ),
+          hq_quantity = 0,
+          pending_quantity = (
+            SELECT COALESCE(SUM(quantity), 0)
+            FROM phieu_lenh_chua_san_xuat
+            WHERE instr(qr_code, '/') > 0
+              AND LOWER(TRIM(substr(qr_code, 1, instr(qr_code, '/') - 1))) = ?
+          ),
+          quantity = (
+            SELECT COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_inventory
+            WHERE LOWER(TRIM(maday)) = ? AND location <> 'Sản phẩm lỗi'
+          ) + (
+            SELECT COALESCE(SUM(quantity), 0)
+            FROM phieu_lenh_chua_san_xuat
+            WHERE instr(qr_code, '/') > 0
+              AND LOWER(TRIM(substr(qr_code, 1, instr(qr_code, '/') - 1))) = ?
+          )
+        WHERE scope = 'total' AND maday_key = ?
+      `,
+      args: [madayKey, madayKey, madayKey, madayKey, madayKey, madayKey, madayKey],
+    },
+    ...(['inventory', 'total'] as const).map((scope) => ({
+      sql: `
+        UPDATE layout_tong_btp_bundle_summary
+        SET
+          bundle_count = (
+            SELECT MIN(quantity)
+            FROM layout_tong_btp_bundle_components
+            WHERE scope = ? AND masp_key = layout_tong_btp_bundle_summary.masp_key
+          ),
+          has_stock = CASE WHEN EXISTS (
+            SELECT 1
+            FROM layout_tong_btp_bundle_components
+            WHERE scope = ? AND masp_key = layout_tong_btp_bundle_summary.masp_key
+              AND (quantity > 0 OR defective_quantity > 0)
+          ) THEN 1 ELSE 0 END
+        WHERE scope = ?
+          AND masp_key IN (
+            SELECT masp_key
+            FROM layout_tong_btp_bundle_components
+            WHERE scope = ? AND maday_key = ?
+          )
+      `,
+      args: [scope, scope, scope, scope, madayKey],
+    })),
+    {
+      sql: `
+        UPDATE layout_tong_btp_cache_meta
+        SET valid = 1
+        WHERE cache_name = 'bundle-stats'
+      `,
+    },
+  ];
+}
+
+export async function ensureLayoutBundleCache() {
+  const result = await db.execute({
+    sql: 'SELECT version, valid FROM layout_tong_btp_cache_meta WHERE cache_name = ?',
+    args: ['bundle-stats'],
+  });
+  const cache = result.rows[0];
+  if (
+    Number(cache?.version) !== LAYOUT_BUNDLE_CACHE_VERSION ||
+    Number(cache?.valid) !== 1
+  ) {
+    await db.executeBatch(getLayoutBundleCacheRebuildStatements());
+  }
+}
+
 let initialized = false;
 
 export async function initDatabase() {
@@ -253,6 +485,24 @@ export async function initDatabase() {
       maday TEXT NOT NULL DEFAULT '',
       quantity INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'Hoàn thành',
+      location TEXT NOT NULL DEFAULT 'Layout BTP',
+      scanned_at TEXT NOT NULL
+    )
+  `);
+  const inventoryColumns = await db.execute('PRAGMA table_info(layout_tong_btp_inventory)');
+  if (!inventoryColumns.rows.some((column) => String(column.name) === 'location')) {
+    await db.execute(
+      "ALTER TABLE layout_tong_btp_inventory ADD COLUMN location TEXT NOT NULL DEFAULT 'Layout BTP'"
+    );
+  }
+
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS layout_tong_btp_hq (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      qr_code TEXT NOT NULL UNIQUE,
+      maday TEXT NOT NULL DEFAULT '',
+      quantity INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'Hoàn thành',
       scanned_at TEXT NOT NULL
     )
   `);
@@ -273,6 +523,68 @@ export async function initDatabase() {
       quantity INTEGER NOT NULL CHECK (quantity > 0),
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
+  `);
+
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS layout_tong_btp_bundle_components (
+      scope TEXT NOT NULL,
+      masp_key TEXT NOT NULL,
+      maday_key TEXT NOT NULL,
+      masp TEXT NOT NULL,
+      maday TEXT NOT NULL,
+      tensanpham TEXT NOT NULL DEFAULT '',
+      quantity INTEGER NOT NULL DEFAULT 0,
+      layout_quantity INTEGER NOT NULL DEFAULT 0,
+      hq_quantity INTEGER NOT NULL DEFAULT 0,
+      unplanned_quantity INTEGER NOT NULL DEFAULT 0,
+      defective_quantity INTEGER NOT NULL DEFAULT 0,
+      pending_quantity INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (scope, masp_key, maday_key)
+    )
+  `);
+  const bundleComponentColumns = await db.execute(
+    'PRAGMA table_info(layout_tong_btp_bundle_components)'
+  );
+  for (const column of [
+    'layout_quantity',
+    'hq_quantity',
+    'unplanned_quantity',
+    'defective_quantity',
+    'pending_quantity',
+  ]) {
+    if (!bundleComponentColumns.rows.some((item) => String(item.name) === column)) {
+      await db.execute(
+        `ALTER TABLE layout_tong_btp_bundle_components ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+  }
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS layout_tong_btp_bundle_summary (
+      scope TEXT NOT NULL,
+      masp_key TEXT NOT NULL,
+      masp TEXT NOT NULL,
+      tensanpham TEXT NOT NULL DEFAULT '',
+      bundle_count INTEGER NOT NULL DEFAULT 0,
+      has_stock INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (scope, masp_key)
+    )
+  `);
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS layout_tong_btp_cache_meta (
+      cache_name TEXT PRIMARY KEY,
+      version INTEGER NOT NULL,
+      valid INTEGER NOT NULL DEFAULT 0
+    )
+  `);
+  const cacheMetaColumns = await db.execute('PRAGMA table_info(layout_tong_btp_cache_meta)');
+  if (!cacheMetaColumns.rows.some((column) => String(column.name) === 'valid')) {
+    await db.execute(
+      'ALTER TABLE layout_tong_btp_cache_meta ADD COLUMN valid INTEGER NOT NULL DEFAULT 0'
+    );
+  }
+  await db.execute(`
+    INSERT OR IGNORE INTO layout_tong_btp_cache_meta (cache_name, version, valid)
+    VALUES ('bundle-stats', 0, 0)
   `);
 
   const ensureQuantityColumn = async (
@@ -330,9 +642,112 @@ export async function initDatabase() {
     ON layout_tong_btp_inventory (maday)
   `);
   await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_tong_btp_inventory_normalized_maday
+    ON layout_tong_btp_inventory (LOWER(TRIM(maday)))
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_tong_btp_inventory_location
+    ON layout_tong_btp_inventory (location, maday)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_tong_btp_hq_maday
+    ON layout_tong_btp_hq (maday)
+  `);
+  await db.execute(`
     CREATE INDEX IF NOT EXISTS idx_sublist_masp_maday
     ON sublist (masp, maday)
   `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_bundle_components_maday
+    ON layout_tong_btp_bundle_components (scope, maday_key)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_bundle_summary_stock
+    ON layout_tong_btp_bundle_summary (scope, has_stock, masp_key)
+  `);
+
+  await db.executeBatch([
+    {
+      sql: `
+        CREATE TRIGGER IF NOT EXISTS layout_stock_guard_inventory_hq
+        BEFORE INSERT ON layout_tong_btp_inventory
+        WHEN EXISTS (
+          SELECT 1 FROM layout_tong_btp_hq WHERE qr_code = NEW.qr_code
+        )
+        BEGIN
+          SELECT RAISE(ABORT, 'UNIQUE constraint failed: stock_qr_registry.qr_code');
+        END
+      `,
+    },
+    {
+      sql: `
+        CREATE TRIGGER IF NOT EXISTS layout_stock_guard_hq
+        BEFORE INSERT ON layout_tong_btp_hq
+        WHEN EXISTS (
+          SELECT 1 FROM layout_tong_btp_inventory WHERE qr_code = NEW.qr_code
+        ) OR EXISTS (
+          SELECT 1 FROM phieu_lenh_chua_san_xuat WHERE qr_code = NEW.qr_code
+        ) OR EXISTS (
+          SELECT 1 FROM lich_su_in_phieu WHERE qr_code = NEW.qr_code
+        )
+        BEGIN
+          SELECT RAISE(ABORT, 'UNIQUE constraint failed: stock_qr_registry.qr_code');
+        END
+      `,
+    },
+    {
+      sql: `
+        CREATE TRIGGER IF NOT EXISTS layout_stock_guard_pending
+        BEFORE INSERT ON phieu_lenh_chua_san_xuat
+        WHEN EXISTS (
+          SELECT 1 FROM layout_tong_btp_inventory WHERE qr_code = NEW.qr_code
+        ) OR EXISTS (
+          SELECT 1 FROM layout_tong_btp_hq WHERE qr_code = NEW.qr_code
+        )
+        BEGIN
+          SELECT RAISE(ABORT, 'UNIQUE constraint failed: stock_qr_registry.qr_code');
+        END
+      `,
+    },
+    {
+      sql: `
+        CREATE TRIGGER IF NOT EXISTS layout_stock_guard_print_history
+        BEFORE INSERT ON lich_su_in_phieu
+        WHEN EXISTS (
+          SELECT 1 FROM layout_tong_btp_hq WHERE qr_code = NEW.qr_code
+        )
+        BEGIN
+          SELECT RAISE(ABORT, 'UNIQUE constraint failed: stock_qr_registry.qr_code');
+        END
+      `,
+    },
+  ]);
+
+  const invalidationTables = [
+    'sublist',
+    'layout_tong_btp_inventory',
+    'layout_tong_btp_hq',
+    'phieu_lenh_chua_san_xuat',
+    'layout_tong_btp_bundle_components',
+    'layout_tong_btp_bundle_summary',
+  ] as const;
+  const invalidationEvents = ['INSERT', 'UPDATE', 'DELETE'] as const;
+  await db.executeBatch(
+    invalidationTables.flatMap((table) =>
+      invalidationEvents.map((event) => ({
+        sql: `
+          CREATE TRIGGER IF NOT EXISTS layout_bundle_dirty_${table}_${event.toLowerCase()}
+          AFTER ${event} ON ${table}
+          BEGIN
+            UPDATE layout_tong_btp_cache_meta
+            SET valid = 0
+            WHERE cache_name = 'bundle-stats';
+          END
+        `,
+      }))
+    )
+  );
 
   initialized = true;
+  await ensureLayoutBundleCache();
 }

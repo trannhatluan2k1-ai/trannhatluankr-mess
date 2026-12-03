@@ -1,4 +1,9 @@
-import { db, initDatabase } from '@/lib/db';
+import {
+  db,
+  ensureLayoutBundleCache,
+  getLayoutBundleCacheRefreshStatements,
+  initDatabase,
+} from '@/lib/db';
 import { authorizeProductionRequest } from '@/lib/server-auth';
 
 const NO_STORE = { 'Cache-Control': 'no-store' };
@@ -264,6 +269,7 @@ export async function POST(request: Request) {
     if (!authorization.ok) return authorization.response;
 
     await initDatabase();
+    await ensureLayoutBundleCache();
     const body = await request.json();
     const qrCode = String(body?.qr_code ?? '').trim();
 
@@ -279,6 +285,16 @@ export async function POST(request: Request) {
     if (dupRes.rows.length > 0) {
       return Response.json(
         { error: `Mã QR "${qrCode}" đã tồn tại trong lịch sử in phiếu` },
+        { status: 409 }
+      );
+    }
+    const hqDuplicate = await db.execute({
+      sql: 'SELECT 1 FROM layout_tong_btp_hq WHERE qr_code = ? LIMIT 1',
+      args: [qrCode],
+    });
+    if (hqDuplicate.rows.length > 0) {
+      return Response.json(
+        { error: `Mã QR "${qrCode}" đang được quản lý trong tồn kho BTP HQ` },
         { status: 409 }
       );
     }
@@ -322,8 +338,6 @@ export async function POST(request: Request) {
 
     const subRow: Record<string, any> = subRes.rows[0] || {};
     const scannedAt = formatNowLocal();
-    const isLocalFile = (process.env.DB_URL || 'file:./data/dev.db').startsWith('file:');
-
     const insertHistorySql =
       'INSERT INTO lich_su_in_phieu (qr_code, quantity, scanned_at) VALUES (?, ?, ?)';
 
@@ -354,20 +368,11 @@ export async function POST(request: Request) {
       scannedAt,
     ];
 
-    if (isLocalFile) {
-      await db.execute('BEGIN TRANSACTION');
-      try {
-        await db.execute({ sql: insertHistorySql, args: [qrCode, quantity, scannedAt] });
-        await db.execute({ sql: insertPendingSql, args: pendingArgs });
-        await db.execute('COMMIT');
-      } catch (err) {
-        await db.execute('ROLLBACK');
-        throw err;
-      }
-    } else {
-      await db.execute({ sql: insertHistorySql, args: [qrCode, quantity, scannedAt] });
-      await db.execute({ sql: insertPendingSql, args: pendingArgs });
-    }
+    await db.executeBatch([
+      { sql: insertHistorySql, args: [qrCode, quantity, scannedAt] },
+      { sql: insertPendingSql, args: pendingArgs },
+      ...getLayoutBundleCacheRefreshStatements(firstItem),
+    ]);
 
     return Response.json(
       {
@@ -401,6 +406,7 @@ export async function DELETE(request: Request) {
     if (!authorization.ok) return authorization.response;
 
     await initDatabase();
+    await ensureLayoutBundleCache();
     const url = new URL(request.url);
     const idParam = url.searchParams.get('id');
     const requestedQrCode = (url.searchParams.get('qr_code') || '').trim();
@@ -446,6 +452,7 @@ export async function DELETE(request: Request) {
       );
     }
 
+    const maday = qrCode.split('/')[0]?.trim() || '';
     await db.executeBatch([
       {
         sql: 'DELETE FROM lich_su_in_phieu WHERE id = ?',
@@ -460,9 +467,14 @@ export async function DELETE(request: Request) {
         args: [qrCode],
       },
       {
+        sql: 'DELETE FROM layout_tong_btp_hq WHERE qr_code = ?',
+        args: [qrCode],
+      },
+      {
         sql: 'DELETE FROM layout_tong_btp_history WHERE qr_code = ?',
         args: [qrCode],
       },
+      ...getLayoutBundleCacheRefreshStatements(maday),
     ]);
 
     return Response.json({ ok: true, deletedQr: qrCode });

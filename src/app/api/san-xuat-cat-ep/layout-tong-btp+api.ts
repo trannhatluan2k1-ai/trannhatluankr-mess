@@ -1,4 +1,10 @@
-import { db, initDatabase } from '@/lib/db';
+import {
+  db,
+  getLayoutBundleCacheRebuildStatements,
+  getLayoutBundleCacheRefreshStatements,
+  ensureLayoutBundleCache,
+  initDatabase,
+} from '@/lib/db';
 import { authorizeRequest } from '@/lib/server-auth';
 
 const RESOURCE = 'layout-tong-btp';
@@ -20,8 +26,23 @@ const PENDING_COLUMNS = [
   'gc',
 ] as const;
 
-type ViewName = 'history' | 'inventory' | 'bundles' | 'orders' | 'total';
+type ViewName =
+  | 'history'
+  | 'inventory'
+  | 'bundles'
+  | 'orders'
+  | 'total'
+  | 'hq'
+  | 'unplanned'
+  | 'defective';
 type OrderRow = { masp: string; quantity: number };
+type StockLocation = 'Layout BTP' | 'Tồn kho không có kế hoạch' | 'Sản phẩm lỗi';
+
+const STOCK_LOCATIONS: Record<string, StockLocation> = {
+  layout: 'Layout BTP',
+  unplanned: 'Tồn kho không có kế hoạch',
+  defective: 'Sản phẩm lỗi',
+};
 
 function localTimestamp(): string {
   const date = new Date();
@@ -35,13 +56,32 @@ function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, '\\$&');
 }
 
+function parseQrCode(qrCode: string) {
+  const parts = qrCode.split('/').map((part) => part.trim());
+  const quantity = Number(parts[2]);
+  if (
+    parts.length < 3 ||
+    !parts[0] ||
+    !parts[1] ||
+    !/^\d+$/.test(parts[2] || '') ||
+    !Number.isSafeInteger(quantity) ||
+    quantity <= 0
+  ) {
+    return null;
+  }
+  return { maday: parts[0], quantity };
+}
+
 function getView(value: string | null): ViewName | null {
   if (
     value === 'history' ||
     value === 'inventory' ||
     value === 'bundles' ||
     value === 'orders' ||
-    value === 'total'
+    value === 'total' ||
+    value === 'hq' ||
+    value === 'unplanned' ||
+    value === 'defective'
   ) {
     return value;
   }
@@ -62,99 +102,175 @@ async function getPermissions(username: string, isAdmin: boolean) {
   };
 }
 
-async function getBundleRows(includePending: boolean, search: string) {
-  const [componentResult, inventoryResult, pendingResult, orderResult] = await Promise.all([
-    db.execute(`
+async function getBundleRows(
+  scope: 'inventory' | 'total',
+  filters: URLSearchParams,
+  includeDetails = false,
+  exactMasp?: string
+) {
+  const productCode = (filters.get('masp') || '').trim();
+  const wireCode = (filters.get('maday') || '').trim();
+  const orderStatus = (filters.get('has_order') || '').trim();
+  const clauses = ['s.scope = ?', 's.has_stock = 1'];
+  const args: (string | number)[] = [scope];
+  if (productCode) {
+    clauses.push("LOWER(s.masp) LIKE LOWER(?) ESCAPE '\\'");
+    args.push(`%${escapeLike(productCode)}%`);
+  }
+  if (wireCode) {
+    clauses.push(`
+      EXISTS (
+        SELECT 1
+        FROM layout_tong_btp_bundle_components searched
+        WHERE searched.scope = s.scope
+          AND searched.masp_key = s.masp_key
+          AND LOWER(searched.maday) LIKE LOWER(?) ESCAPE '\\'
+      )
+    `);
+    args.push(`%${escapeLike(wireCode)}%`);
+  }
+  if (orderStatus === 'yes') clauses.push('o.masp IS NOT NULL');
+  if (orderStatus === 'no') clauses.push('o.masp IS NULL');
+  if (exactMasp !== undefined) {
+    clauses.push('s.masp_key = LOWER(TRIM(?))');
+    args.push(exactMasp);
+  }
+  const where = clauses.join(' AND ');
+  const summaryQuery = {
+    sql: `
       SELECT
-        MIN(TRIM(masp)) AS masp,
-        MIN(TRIM(maday)) AS maday,
-        MIN(NULLIF(TRIM(tensanpham), '')) AS tensanpham
-      FROM sublist
-      WHERE TRIM(masp) <> '' AND TRIM(maday) <> ''
-      GROUP BY LOWER(TRIM(masp)), LOWER(TRIM(maday))
-      ORDER BY LOWER(TRIM(masp)), LOWER(TRIM(maday))
-    `),
-    db.execute(`
-      SELECT LOWER(TRIM(maday)) AS key, SUM(quantity) AS quantity
-      FROM layout_tong_btp_inventory
-      GROUP BY LOWER(TRIM(maday))
-    `),
-    includePending
-      ? db.execute(`
-          SELECT
-            LOWER(TRIM(substr(qr_code, 1, instr(qr_code, '/') - 1))) AS key,
-            SUM(quantity) AS quantity
-          FROM phieu_lenh_chua_san_xuat
-          WHERE instr(qr_code, '/') > 0
-          GROUP BY LOWER(TRIM(substr(qr_code, 1, instr(qr_code, '/') - 1)))
-        `)
-      : Promise.resolve({ rows: [] }),
-    db.execute('SELECT masp, quantity FROM layout_tong_btp_orders'),
-  ]);
+        s.masp_key,
+        s.masp,
+        s.tensanpham,
+        s.bundle_count,
+        c.maday_key,
+        c.maday,
+        c.quantity,
+        c.hq_quantity,
+        c.defective_quantity,
+        c.pending_quantity,
+        o.quantity AS order_quantity
+      FROM layout_tong_btp_bundle_summary s
+      JOIN layout_tong_btp_bundle_components c
+        ON c.scope = s.scope AND c.masp_key = s.masp_key
+      LEFT JOIN layout_tong_btp_orders o
+        ON LOWER(TRIM(o.masp)) = s.masp_key
+      WHERE ${where}
+      ORDER BY LOWER(s.masp), LOWER(c.maday)
+    `,
+    args,
+  };
+  let result: Awaited<ReturnType<typeof db.execute>>;
+  try {
+    result = await db.execute(summaryQuery);
+  } catch (error) {
+    console.error('Layout bundle cache read failed; rebuilding cache:', error);
+    await db.executeBatch(getLayoutBundleCacheRebuildStatements());
+    result = await db.execute(summaryQuery);
+  }
 
-  const inventoryByMaday = new Map(
-    inventoryResult.rows.map((row) => [String(row.key), Number(row.quantity) || 0])
-  );
-  const pendingByMaday = new Map(
-    pendingResult.rows.map((row) => [String(row.key), Number(row.quantity) || 0])
-  );
-  const ordersByMasp = new Map(
-    orderResult.rows.map((row) => [
-      String(row.masp).trim().toLowerCase(),
-      Number(row.quantity) || 0,
-    ])
-  );
   const grouped = new Map<
     string,
     {
       masp: string;
       tensanpham: string;
-      madays: { maday: string; quantity: number }[];
-      hasStock: boolean;
+      madays: {
+        maday: string;
+        madayKey: string;
+        quantity: number;
+        completedQuantity?: number;
+        incompleteQuantity?: number;
+        defectiveQuantity: number;
+        hqQuantity: number;
+        pendingQuantity: number;
+      }[];
       bundleCount: number;
       orderQuantity: number | null;
     }
   >();
-
-  for (const component of componentResult.rows) {
-    const masp = String(component.masp || '').trim();
-    const maday = String(component.maday || '').trim();
-    if (!masp || !maday) continue;
-
-    const key = masp.toLowerCase();
+  for (const row of result.rows) {
+    const key = String(row.masp_key);
     let product = grouped.get(key);
     if (!product) {
       product = {
-        masp,
-        tensanpham: String(component.tensanpham || ''),
+        masp: String(row.masp || ''),
+        tensanpham: String(row.tensanpham || ''),
         madays: [],
-        hasStock: false,
-        bundleCount: Number.MAX_SAFE_INTEGER,
-        orderQuantity: ordersByMasp.get(key) ?? null,
+        bundleCount: Number(row.bundle_count) || 0,
+        orderQuantity: row.order_quantity == null ? null : Number(row.order_quantity),
       };
       grouped.set(key, product);
     }
-
-    const normalizedMaday = maday.toLowerCase();
-    const inventoryQuantity = inventoryByMaday.get(normalizedMaday) || 0;
-    const pendingQuantity = includePending ? pendingByMaday.get(normalizedMaday) || 0 : 0;
-    const quantity = inventoryQuantity + pendingQuantity;
-    product.madays.push({ maday, quantity });
-    product.hasStock ||= quantity > 0;
-    product.bundleCount = Math.min(product.bundleCount, quantity);
+    product.madays.push({
+      madayKey: String(row.maday_key || ''),
+      maday: String(row.maday || ''),
+      quantity: Number(row.quantity) || 0,
+      hqQuantity: Number(row.hq_quantity) || 0,
+      defectiveQuantity: Number(row.defective_quantity) || 0,
+      pendingQuantity: Number(row.pending_quantity) || 0,
+    });
   }
+  const rows = [...grouped.values()];
+  if (includeDetails && rows.length > 0) {
+    const madayKeys = [...new Set(rows.flatMap((row) => row.madays.map((item) => item.madayKey)))];
+    const statusByMaday = new Map<
+      string,
+      { completedQuantity: number; incompleteQuantity: number }
+    >();
+    const statusQueryBatchSize = 500;
+    for (let offset = 0; offset < madayKeys.length; offset += statusQueryBatchSize) {
+      const batch = madayKeys.slice(offset, offset + statusQueryBatchSize);
+      if (batch.length === 0) continue;
+      const result = await db.execute({
+        sql: `
+          SELECT
+            LOWER(TRIM(maday)) AS maday_key,
+            SUM(CASE WHEN status = 'Chờ gia công' THEN 0 ELSE quantity END) AS completed_quantity,
+            SUM(CASE WHEN status = 'Chờ gia công' THEN quantity ELSE 0 END) AS incomplete_quantity
+          FROM layout_tong_btp_inventory
+          WHERE location <> 'Sản phẩm lỗi'
+            AND LOWER(TRIM(maday)) IN (${batch.map(() => '?').join(', ')})
+          GROUP BY LOWER(TRIM(maday))
+        `,
+        args: batch,
+      });
+      for (const item of result.rows) {
+        statusByMaday.set(String(item.maday_key), {
+          completedQuantity: Number(item.completed_quantity) || 0,
+          incompleteQuantity: Number(item.incomplete_quantity) || 0,
+        });
+      }
+    }
 
-  const normalizedSearch = search.trim().toLowerCase();
-  return [...grouped.values()]
-    .filter((product) => product.hasStock)
-    .filter(
-      (product) =>
-        !normalizedSearch ||
-        product.masp.toLowerCase().includes(normalizedSearch) ||
-        product.tensanpham.toLowerCase().includes(normalizedSearch) ||
-        product.madays.some((item) => item.maday.toLowerCase().includes(normalizedSearch))
-    )
-    .map(({ hasStock: _hasStock, ...product }) => product);
+    for (const product of rows) {
+      for (const item of product.madays) {
+        const status = statusByMaday.get(item.madayKey);
+        item.completedQuantity = (status?.completedQuantity || 0) + item.hqQuantity;
+        item.incompleteQuantity =
+          (status?.incompleteQuantity || 0) +
+          (scope === 'total' ? item.pendingQuantity : 0);
+      }
+    }
+  }
+  const responseRows = rows.map((product) => ({
+    ...product,
+    madays: product.madays.map((item) =>
+      includeDetails
+        ? {
+            maday: item.maday,
+            quantity: item.quantity,
+            completedQuantity: item.completedQuantity || 0,
+            incompleteQuantity: item.incompleteQuantity || 0,
+            defectiveQuantity: item.defectiveQuantity,
+          }
+        : { maday: item.maday, quantity: item.quantity }
+    ),
+  }));
+  return {
+    rows: responseRows,
+    totalQuantity: responseRows.reduce((total, row) => total + row.bundleCount, 0),
+    rowCount: responseRows.length,
+  };
 }
 
 export async function GET(request: Request) {
@@ -168,14 +284,29 @@ export async function GET(request: Request) {
     if (!view) {
       return Response.json({ error: 'Bảng Layout Tổng BTP không hợp lệ' }, { status: 400 });
     }
-    const search = (url.searchParams.get('q') || '').trim();
-    const pattern = `%${escapeLike(search)}%`;
+    if (view === 'bundles' || view === 'total') {
+      await ensureLayoutBundleCache();
+    }
     const permissions = await getPermissions(
       authorization.actor.username,
       authorization.actor.isAdmin
     );
 
     if (view === 'history') {
+      const filterFields = [
+        ['qr_code', 'qr_code'],
+        ['maday', 'maday'],
+        ['quantity', 'quantity'],
+        ['scanned_at', 'scanned_at'],
+      ] as const;
+      const filters = filterFields
+        .map(([param, column]) => {
+          const value = (url.searchParams.get(param) || '').trim();
+          return value
+            ? { clause: `LOWER(CAST(${column} AS TEXT)) LIKE LOWER(?) ESCAPE '\\'`, value }
+            : null;
+        })
+        .filter((filter): filter is { clause: string; value: string } => filter !== null);
       const before = url.searchParams.get('before');
       if (
         before !== null &&
@@ -184,71 +315,191 @@ export async function GET(request: Request) {
         return Response.json({ error: 'Cursor phân trang không hợp lệ' }, { status: 400 });
       }
 
-      const where = [
-        `(? = ''
-          OR LOWER(qr_code) LIKE LOWER(?) ESCAPE '\\'
-          OR LOWER(maday) LIKE LOWER(?) ESCAPE '\\'
-          OR LOWER(scanned_at) LIKE LOWER(?) ESCAPE '\\')`,
-      ];
-      const args: (string | number)[] = [search, pattern, pattern, pattern];
+      const where = filters.map((filter) => filter.clause);
+      const args: (string | number)[] = filters.map((filter) => `%${escapeLike(filter.value)}%`);
+      const allWhere = where.length ? where.join(' AND ') : '1 = 1';
       if (before !== null) {
         where.push('id < ?');
         args.push(Number(before));
       }
 
       const loadAll = url.searchParams.get('all') === '1';
-      const result = await db.execute({
+      const [result, totals] = await Promise.all([
+        db.execute({
         sql: `
           SELECT id, qr_code, maday, quantity, scanned_at
           FROM layout_tong_btp_history
-          WHERE ${where.join(' AND ')}
+          WHERE ${where.length ? where.join(' AND ') : '1 = 1'}
           ORDER BY id DESC
           ${loadAll ? '' : `LIMIT ${HISTORY_PAGE_SIZE + 1}`}
         `,
         args,
-      });
+        }),
+        db.execute({
+          sql: `
+            SELECT COUNT(*) AS row_count, COALESCE(SUM(quantity), 0) AS total_quantity
+            FROM layout_tong_btp_history
+            WHERE ${allWhere}
+          `,
+          args: filters.map((filter) => `%${escapeLike(filter.value)}%`),
+        }),
+      ]);
       const historyHasMore = !loadAll && result.rows.length > HISTORY_PAGE_SIZE;
       return Response.json(
         {
           rows: loadAll ? result.rows : result.rows.slice(0, HISTORY_PAGE_SIZE),
           historyHasMore,
+          totals: {
+            rows: Number(totals.rows[0]?.row_count) || 0,
+            quantity: Number(totals.rows[0]?.total_quantity) || 0,
+          },
           permissions,
         },
         { headers: NO_STORE }
       );
     }
 
-    if (view === 'inventory') {
-      const result = await db.execute({
+    if (view === 'inventory' || view === 'hq' || view === 'unplanned' || view === 'defective') {
+      const querySource =
+        view === 'hq'
+          ? `(
+              SELECT qr_code, maday, quantity, status, scanned_at, 'BTP HQ' AS location
+              FROM layout_tong_btp_hq
+            )`
+          : view === 'inventory'
+            ? `(
+                SELECT qr_code, maday, quantity, status, scanned_at, location
+                FROM layout_tong_btp_inventory
+                UNION ALL
+                SELECT qr_code, maday, quantity, status, scanned_at, 'BTP HQ' AS location
+                FROM layout_tong_btp_hq
+              )`
+            : 'layout_tong_btp_inventory';
+      const fields = [
+        ['qr_code', 'qr_code'],
+        ['maday', 'maday'],
+        ['quantity', 'quantity'],
+        ['status', 'status'],
+        ['location', 'location'],
+        ['scanned_at', 'scanned_at'],
+      ] as const;
+      const filters = fields
+        .map(([param, column]) => {
+          if (param === 'location' && view !== 'inventory') return null;
+          const value = (url.searchParams.get(param) || '').trim();
+          return value
+            ? {
+                clause: `LOWER(CAST(stock.${column} AS TEXT)) LIKE LOWER(?) ESCAPE '\\'`,
+                value,
+              }
+            : null;
+        })
+        .filter((filter): filter is { clause: string; value: string } => filter !== null);
+      const clauses = filters.map((filter) => filter.clause);
+      const filterArgs = filters.map((filter) => `%${escapeLike(filter.value)}%`);
+      if (view === 'unplanned' || view === 'defective') {
+        clauses.push('stock.location = ?');
+        filterArgs.push(STOCK_LOCATIONS[view]);
+      }
+      const where = clauses.length ? clauses.join(' AND ') : '1 = 1';
+      const [result, totals] = await Promise.all([
+        db.execute({
         sql: `
-          SELECT qr_code, maday, quantity, status, scanned_at
-          FROM layout_tong_btp_inventory
-          WHERE ? = ''
-             OR LOWER(qr_code) LIKE LOWER(?) ESCAPE '\\'
-             OR LOWER(maday) LIKE LOWER(?) ESCAPE '\\'
-             OR LOWER(status) LIKE LOWER(?) ESCAPE '\\'
-          ORDER BY id DESC
+          SELECT stock.qr_code, stock.maday, stock.quantity, stock.status, stock.location, stock.scanned_at
+          FROM ${querySource} stock
+          WHERE ${where}
+          ORDER BY stock.scanned_at DESC, stock.qr_code
         `,
-        args: [search, pattern, pattern, pattern],
-      });
-      return Response.json({ rows: result.rows, permissions }, { headers: NO_STORE });
+        args: filterArgs,
+        }),
+        db.execute({
+          sql: `
+            SELECT COUNT(*) AS row_count, COALESCE(SUM(stock.quantity), 0) AS total_quantity
+            FROM ${querySource} stock
+            WHERE ${where}
+          `,
+          args: filterArgs,
+        }),
+      ]);
+      return Response.json(
+        {
+          rows: result.rows,
+          totals: {
+            rows: Number(totals.rows[0]?.row_count) || 0,
+            quantity: Number(totals.rows[0]?.total_quantity) || 0,
+          },
+          permissions,
+        },
+        { headers: NO_STORE }
+      );
     }
 
     if (view === 'orders') {
-      const result = await db.execute({
+      const fields = [
+        ['masp', 'masp'],
+        ['quantity', 'quantity'],
+        ['updated_at', 'updated_at'],
+      ] as const;
+      const filters = fields
+        .map(([param, column]) => {
+          const value = (url.searchParams.get(param) || '').trim();
+          return value
+            ? { clause: `LOWER(CAST(${column} AS TEXT)) LIKE LOWER(?) ESCAPE '\\'`, value }
+            : null;
+        })
+        .filter((filter): filter is { clause: string; value: string } => filter !== null);
+      const where = filters.length ? filters.map((filter) => filter.clause).join(' AND ') : '1 = 1';
+      const args = filters.map((filter) => `%${escapeLike(filter.value)}%`);
+      const [result, totals] = await Promise.all([
+        db.execute({
         sql: `
           SELECT masp, quantity, updated_at
           FROM layout_tong_btp_orders
-          WHERE ? = '' OR LOWER(masp) LIKE LOWER(?) ESCAPE '\\'
+          WHERE ${where}
           ORDER BY LOWER(masp)
         `,
-        args: [search, pattern],
-      });
-      return Response.json({ rows: result.rows, permissions }, { headers: NO_STORE });
+        args,
+        }),
+        db.execute({
+          sql: `SELECT COUNT(*) AS row_count, COALESCE(SUM(quantity), 0) AS total_quantity FROM layout_tong_btp_orders WHERE ${where}`,
+          args,
+        }),
+      ]);
+      return Response.json(
+        {
+          rows: result.rows,
+          totals: {
+            rows: Number(totals.rows[0]?.row_count) || 0,
+            quantity: Number(totals.rows[0]?.total_quantity) || 0,
+          },
+          permissions,
+        },
+        { headers: NO_STORE }
+      );
     }
 
-    const rows = await getBundleRows(view === 'total', search);
-    return Response.json({ rows, permissions }, { headers: NO_STORE });
+    const scope = view === 'total' ? 'total' : 'inventory';
+    const detailMasp = (url.searchParams.get('detail_masp') || '').trim();
+    if (detailMasp) {
+      const detail = await getBundleRows(scope, new URLSearchParams(), true, detailMasp);
+      if (detail.rows.length === 0) {
+        return Response.json({ error: 'Không tìm thấy mã sản phẩm trong thống kê bộ.' }, { status: 404 });
+      }
+      return Response.json({ row: detail.rows[0], permissions }, { headers: NO_STORE });
+    }
+    const stats = await getBundleRows(
+      scope,
+      url.searchParams,
+      url.searchParams.get('include_details') === '1'
+    );
+    return Response.json(
+      {
+        ...stats,
+        totals: { rows: stats.rowCount, quantity: stats.totalQuantity },
+        permissions,
+      },
+      { headers: NO_STORE }
+    );
   } catch (error) {
     console.error('GET layout-tong-btp error:', error);
     return Response.json(
@@ -263,11 +514,133 @@ export async function POST(request: Request) {
     const authorization = await authorizeRequest(request, RESOURCE, 'add');
     if (!authorization.ok) return authorization.response;
     await initDatabase();
+    await ensureLayoutBundleCache();
 
     const body = await request.json();
     const qrCode = String(body?.qr_code || '').trim();
     if (!qrCode) {
       return Response.json({ error: 'Vui lòng quét hoặc nhập mã QR' }, { status: 400 });
+    }
+
+    const target = String(body?.target || 'layout');
+    const scannedAt = localTimestamp();
+    if (target === 'hq') {
+      const parsed = parseQrCode(qrCode);
+      if (!parsed) {
+        return Response.json({ error: 'Mã QR cần có định dạng mã dây/lô/số lượng hợp lệ' }, { status: 400 });
+      }
+
+      const printHistory = await db.execute({
+        sql: 'SELECT 1 FROM lich_su_in_phieu WHERE qr_code = ? LIMIT 1',
+        args: [qrCode],
+      });
+      if (printHistory.rows.length > 0) {
+        return Response.json({ error: 'Mã QR đã có trong lịch sử in phiếu, không thể thêm vào BTP HQ' }, { status: 409 });
+      }
+      const duplicate = await db.execute({
+        sql: `
+          SELECT 1 FROM layout_tong_btp_hq WHERE qr_code = ?
+          UNION ALL
+          SELECT 1 FROM layout_tong_btp_inventory WHERE qr_code = ?
+          UNION ALL
+          SELECT 1 FROM phieu_lenh_chua_san_xuat WHERE qr_code = ?
+          LIMIT 1
+        `,
+        args: [qrCode, qrCode, qrCode],
+      });
+      if (duplicate.rows.length > 0) {
+        return Response.json({ error: 'Mã QR đã tồn tại trong tồn kho hoặc phiếu chờ' }, { status: 409 });
+      }
+
+      await db.executeBatch([
+        {
+          sql: `
+            INSERT INTO layout_tong_btp_hq (qr_code, maday, quantity, scanned_at)
+            VALUES (?, ?, ?, ?)
+          `,
+          args: [qrCode, parsed.maday, parsed.quantity, scannedAt],
+        },
+        ...getLayoutBundleCacheRefreshStatements(parsed.maday),
+      ]);
+      return Response.json(
+        {
+          ok: true,
+          qr_code: qrCode,
+          maday: parsed.maday,
+          quantity: parsed.quantity,
+          location: 'BTP HQ',
+          scanned_at: scannedAt,
+        },
+        { status: 201, headers: NO_STORE }
+      );
+    }
+
+    const location = STOCK_LOCATIONS[target];
+    if (!location) {
+      return Response.json({ error: 'Vị trí tồn kho không hợp lệ' }, { status: 400 });
+    }
+
+    const existing = await db.execute({
+      sql: 'SELECT maday, quantity, status, location FROM layout_tong_btp_inventory WHERE qr_code = ? LIMIT 1',
+      args: [qrCode],
+    });
+    const existingStock = existing.rows[0];
+
+    if (existingStock && String(existingStock.location) === location) {
+      return Response.json({ error: `Mã QR đã ở vị trí ${location}` }, { status: 409 });
+    }
+
+    if (existingStock) {
+      const maday = String(existingStock.maday || '').trim();
+      const statements: { sql: string; args: (string | number)[] }[] = [
+        {
+          sql: 'UPDATE layout_tong_btp_inventory SET location = ?, scanned_at = ? WHERE qr_code = ?',
+          args: [location, scannedAt, qrCode],
+        },
+      ];
+      if (target === 'layout') {
+        statements.push({
+          sql: 'DELETE FROM phieu_lenh_chua_san_xuat WHERE qr_code = ?',
+          args: [qrCode],
+        });
+        statements.push({
+          sql: `
+            INSERT INTO layout_tong_btp_history (qr_code, maday, quantity, scanned_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(qr_code) DO NOTHING
+          `,
+          args: [qrCode, maday, Number(existingStock.quantity), scannedAt],
+        });
+      }
+      await db.executeBatch([...statements, ...getLayoutBundleCacheRefreshStatements(maday)]);
+      return Response.json(
+        {
+          ok: true,
+          qr_code: qrCode,
+          maday,
+          quantity: Number(existingStock.quantity),
+          location,
+          status: String(existingStock.status || 'Hoàn thành'),
+          moved: true,
+          scanned_at: scannedAt,
+        },
+        { status: 200, headers: NO_STORE }
+      );
+    }
+
+    if (target !== 'layout') {
+      return Response.json(
+        { error: 'Mã QR chưa có trong tồn kho, không thể chuyển vị trí' },
+        { status: 404 }
+      );
+    }
+
+    const hqDuplicate = await db.execute({
+      sql: 'SELECT 1 FROM layout_tong_btp_hq WHERE qr_code = ? LIMIT 1',
+      args: [qrCode],
+    });
+    if (hqDuplicate.rows.length > 0) {
+      return Response.json({ error: 'Mã QR này đang thuộc tồn kho BTP HQ' }, { status: 409 });
     }
 
     const pendingResult = await db.execute({
@@ -279,27 +652,28 @@ export async function POST(request: Request) {
       return Response.json({ error: 'Phiếu không tồn tại trong danh sách chưa sản xuất' }, { status: 404 });
     }
 
-    const maday = qrCode.split('/')[0]?.trim() || '';
+    const parsed = parseQrCode(qrCode);
+    const maday = parsed?.maday || '';
     const quantity = Number(pending.quantity);
-    if (!maday || !Number.isSafeInteger(quantity) || quantity <= 0) {
+    if (!parsed || !Number.isSafeInteger(quantity) || quantity <= 0) {
       return Response.json({ error: 'Dữ liệu QR trong phiếu chưa sản xuất không hợp lệ' }, { status: 409 });
     }
 
-    const scannedAt = localTimestamp();
     const status = String(pending.gc || '').trim() ? 'Chờ gia công' : 'Hoàn thành';
     await db.executeBatch([
       {
         sql: `
           INSERT INTO layout_tong_btp_inventory
-            (qr_code, maday, quantity, status, scanned_at)
-          VALUES (?, ?, ?, ?, ?)
+            (qr_code, maday, quantity, status, location, scanned_at)
+          VALUES (?, ?, ?, ?, ?, ?)
         `,
-        args: [qrCode, maday, quantity, status, scannedAt],
+        args: [qrCode, maday, quantity, status, location, scannedAt],
       },
       {
         sql: `
           INSERT INTO layout_tong_btp_history (qr_code, maday, quantity, scanned_at)
           VALUES (?, ?, ?, ?)
+          ON CONFLICT(qr_code) DO NOTHING
         `,
         args: [qrCode, maday, quantity, scannedAt],
       },
@@ -307,10 +681,11 @@ export async function POST(request: Request) {
         sql: 'DELETE FROM phieu_lenh_chua_san_xuat WHERE qr_code = ?',
         args: [qrCode],
       },
+      ...getLayoutBundleCacheRefreshStatements(maday),
     ]);
 
     return Response.json(
-      { ok: true, qr_code: qrCode, maday, quantity, status, scanned_at: scannedAt },
+      { ok: true, qr_code: qrCode, maday, quantity, status, location, scanned_at: scannedAt },
       { status: 201, headers: NO_STORE }
     );
   } catch (error) {
@@ -378,17 +753,39 @@ export async function DELETE(request: Request) {
     await initDatabase();
 
     const url = new URL(request.url);
+    if (url.searchParams.get('target') === 'hq') {
+      const qrCode = (url.searchParams.get('qr_code') || '').trim();
+      if (!qrCode) {
+        return Response.json({ error: 'Thiếu mã QR BTP HQ cần xóa' }, { status: 400 });
+      }
+      const found = await db.execute({
+        sql: 'SELECT maday FROM layout_tong_btp_hq WHERE qr_code = ? LIMIT 1',
+        args: [qrCode],
+      });
+      if (!found.rows.length) {
+        return Response.json({ error: 'Không tìm thấy mã QR trong BTP HQ' }, { status: 404 });
+      }
+      await db.executeBatch([
+        {
+          sql: 'DELETE FROM layout_tong_btp_hq WHERE qr_code = ?',
+          args: [qrCode],
+        },
+        ...getLayoutBundleCacheRefreshStatements(String(found.rows[0].maday || '')),
+      ]);
+      return Response.json({ ok: true, deletedQr: qrCode }, { headers: NO_STORE });
+    }
     if (url.searchParams.get('target') === 'orders') {
       await db.execute('DELETE FROM layout_tong_btp_orders');
       return Response.json({ ok: true, deletedOrders: true }, { headers: NO_STORE });
     }
+    await ensureLayoutBundleCache();
 
     const qrCode = (url.searchParams.get('qr_code') || '').trim();
     if (!qrCode) {
       return Response.json({ error: 'Thiếu mã QR cần xóa khỏi lịch sử quét Layout' }, { status: 400 });
     }
     const layoutHistoryResult = await db.execute({
-      sql: 'SELECT qr_code FROM layout_tong_btp_history WHERE qr_code = ? LIMIT 1',
+      sql: 'SELECT qr_code, maday FROM layout_tong_btp_history WHERE qr_code = ? LIMIT 1',
       args: [qrCode],
     });
     if (layoutHistoryResult.rows.length === 0) {
@@ -406,14 +803,18 @@ export async function DELETE(request: Request) {
       );
     }
 
-    const statements = [];
+    const statements: { sql: string; args?: (string | number)[] }[] = [];
+    let pendingRestore: { sql: string; args: (string | number)[] } | null = null;
+    const maday =
+      String(layoutHistoryResult.rows[0].maday || '').trim() ||
+      qrCode.split('/')[0]?.trim() ||
+      '';
     if (productionHistoryResult.rows.length > 0) {
       const productionHistory = await db.execute({
         sql: 'SELECT quantity, scanned_at FROM lich_su_in_phieu WHERE qr_code = ? LIMIT 1',
         args: [qrCode],
       });
       const record = productionHistory.rows[0];
-      const maday = qrCode.split('/')[0]?.trim() || '';
       if (!maday) {
         return Response.json({ error: 'Không thể khôi phục phiếu: mã QR không có mã dây' }, { status: 409 });
       }
@@ -428,7 +829,7 @@ export async function DELETE(request: Request) {
         args: [maday],
       });
       const sublist = sublistResult.rows[0] || {};
-      statements.push({
+      pendingRestore = {
         sql: `
           INSERT INTO phieu_lenh_chua_san_xuat (
             qr_code, quantity, tensanpham, daydien, chieudai,
@@ -458,17 +859,16 @@ export async function DELETE(request: Request) {
           ...PENDING_COLUMNS.map((column) => String(sublist[column] ?? '')),
           String(record.scanned_at),
         ],
-      });
+      };
     }
+    statements.push({
+      sql: 'DELETE FROM layout_tong_btp_inventory WHERE qr_code = ?',
+      args: [qrCode],
+    });
+    if (pendingRestore) statements.push(pendingRestore);
     statements.push(
-      {
-        sql: 'DELETE FROM layout_tong_btp_inventory WHERE qr_code = ?',
-        args: [qrCode],
-      },
-      {
-        sql: 'DELETE FROM layout_tong_btp_history WHERE qr_code = ?',
-        args: [qrCode],
-      }
+      { sql: 'DELETE FROM layout_tong_btp_history WHERE qr_code = ?', args: [qrCode] },
+      ...getLayoutBundleCacheRefreshStatements(maday)
     );
     await db.executeBatch(statements);
 

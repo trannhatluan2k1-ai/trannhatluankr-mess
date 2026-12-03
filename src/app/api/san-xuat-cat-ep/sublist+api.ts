@@ -1,4 +1,9 @@
-import { db, initDatabase } from '@/lib/db';
+import {
+  db,
+  ensureLayoutBundleCache,
+  getLayoutBundleCacheRebuildStatements,
+  initDatabase,
+} from '@/lib/db';
 
 export const SUBLIST_FIELDS = [
   'masp',
@@ -55,6 +60,7 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   try {
     await initDatabase();
+    await ensureLayoutBundleCache();
     const body = await request.json();
     const items: Record<string, any>[] = Array.isArray(body?.items)
       ? body.items
@@ -68,26 +74,11 @@ export async function POST(request: Request) {
 
     const placeholders = SUBLIST_FIELDS.map(() => '?').join(', ');
     const sql = `INSERT INTO sublist (${SUBLIST_FIELDS.join(', ')}) VALUES (${placeholders})`;
-    const isLocalFile = (process.env.DB_URL || 'file:./data/dev.db').startsWith('file:');
-
-    if (isLocalFile) {
-      await db.execute('BEGIN TRANSACTION');
-      try {
-        for (const row of items) {
-          const args = SUBLIST_FIELDS.map((field) => String(row?.[field] ?? '').trim());
-          await db.execute({ sql, args });
-        }
-        await db.execute('COMMIT');
-      } catch (err) {
-        await db.execute('ROLLBACK');
-        throw err;
-      }
-    } else {
-      for (const row of items) {
-        const args = SUBLIST_FIELDS.map((field) => String(row?.[field] ?? '').trim());
-        await db.execute({ sql, args });
-      }
-    }
+    const statements = items.map((row) => ({
+      sql,
+      args: SUBLIST_FIELDS.map((field) => String(row?.[field] ?? '').trim()),
+    }));
+    await db.executeBatch([...statements, ...getLayoutBundleCacheRebuildStatements()]);
 
     return Response.json({ ok: true, count: items.length }, { status: 201 });
   } catch (error) {
@@ -99,6 +90,7 @@ export async function POST(request: Request) {
 export async function PUT(request: Request) {
   try {
     await initDatabase();
+    await ensureLayoutBundleCache();
     const body = await request.json();
     const rows: Record<string, any>[] = Array.isArray(body?.rows) ? body.rows : [];
 
@@ -108,37 +100,18 @@ export async function PUT(request: Request) {
 
     const setClause = SUBLIST_FIELDS.map((f) => `${f} = ?`).join(', ');
     const sql = `UPDATE sublist SET ${setClause} WHERE id = ?`;
-    const isLocalFile = (process.env.DB_URL || 'file:./data/dev.db').startsWith('file:');
 
-    let updated = 0;
-    if (isLocalFile) {
-      await db.execute('BEGIN TRANSACTION');
-      try {
-        for (const r of rows) {
-          if (!r?.id) continue;
-          const args = [
-            ...SUBLIST_FIELDS.map((field) => String(r?.[field] ?? '').trim()),
-            Number(r.id),
-          ];
-          await db.execute({ sql, args });
-          updated += 1;
-        }
-        await db.execute('COMMIT');
-      } catch (err) {
-        await db.execute('ROLLBACK');
-        throw err;
-      }
-    } else {
-      for (const r of rows) {
-        if (!r?.id) continue;
-        const args = [
-          ...SUBLIST_FIELDS.map((field) => String(r?.[field] ?? '').trim()),
-          Number(r.id),
-        ];
-        await db.execute({ sql, args });
-        updated += 1;
-      }
-    }
+    const statements = rows
+      .filter((row) => row?.id)
+      .map((row) => ({
+        sql,
+        args: [
+          ...SUBLIST_FIELDS.map((field) => String(row?.[field] ?? '').trim()),
+          Number(row.id),
+        ],
+      }));
+    const updated = statements.length;
+    await db.executeBatch([...statements, ...getLayoutBundleCacheRebuildStatements()]);
 
     return Response.json({ ok: true, updated });
   } catch (error) {
@@ -150,6 +123,7 @@ export async function PUT(request: Request) {
 export async function DELETE(request: Request) {
   try {
     await initDatabase();
+    await ensureLayoutBundleCache();
     const url = new URL(request.url);
     const all = url.searchParams.get('all');
 
@@ -160,7 +134,10 @@ export async function DELETE(request: Request) {
       );
     }
 
-    await db.execute('DELETE FROM sublist');
+    await db.executeBatch([
+      { sql: 'DELETE FROM sublist' },
+      ...getLayoutBundleCacheRebuildStatements(),
+    ]);
     return Response.json({ ok: true, message: 'Đã xóa toàn bộ dữ liệu Sublist' });
   } catch (error) {
     console.error('DELETE sublist error:', error);
