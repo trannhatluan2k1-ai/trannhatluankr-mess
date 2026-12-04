@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import * as XLSX from 'xlsx';
 import ApplicatorPanel from './ApplicatorPanel';
+import AccountPanel from './AccountPanel';
 import MaterialPanel from './MaterialPanel';
 import PermissionPanel from './PermissionPanel';
 import StandardPanel from './StandardPanel';
@@ -44,7 +45,13 @@ type SublistRow = {
   id?: number;
 } & Record<SublistField, string>;
 
-type MainSection = 'sublist' | 'tieu-chuan-ep' | 'vat-tu' | 'applicator' | 'permissions';
+type MainSection =
+  | 'sublist'
+  | 'tieu-chuan-ep'
+  | 'vat-tu'
+  | 'applicator'
+  | 'permissions'
+  | 'accounts';
 type SublistAction = 'export' | 'add' | 'update' | 'delete';
 type AddMode = 'auto' | 'manual';
 
@@ -448,6 +455,15 @@ const fetchSublistByMaday = async (queryMaday = '') => {
       {/* 4 Nút chính trên Admin */}
       <View style={styles.mainBtnRow}>
         <TouchableOpacity
+          style={[styles.mainBtn, activeSection === 'accounts' && styles.mainBtnActive]}
+          onPress={() => setActiveSection('accounts')}
+        >
+          <Text style={[styles.mainBtnText, activeSection === 'accounts' && styles.mainBtnTextActive]}>
+            Quản lý tài khoản
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
           style={[styles.mainBtn, activeSection === 'permissions' && styles.mainBtnActive]}
           onPress={() => setActiveSection('permissions')}
         >
@@ -840,6 +856,11 @@ const fetchSublistByMaday = async (queryMaday = '') => {
       {activeSection === 'permissions' && (
         <View style={styles.panel}>
           <PermissionPanel />
+        </View>
+      )}
+      {activeSection === 'accounts' && (
+        <View style={styles.panel}>
+          <AccountPanel />
         </View>
       )}
     </ScrollView>

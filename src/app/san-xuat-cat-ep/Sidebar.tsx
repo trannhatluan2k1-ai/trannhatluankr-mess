@@ -1,4 +1,5 @@
-import { clearAuthSession, getUserRole } from '@/lib/auth';
+import { clearAuthSession, getUserDepartment, getUserRole } from '@/lib/auth';
+import { DEPARTMENTS } from '@/lib/departments';
 import { usePathname, useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
 import {
@@ -17,7 +18,7 @@ export type NavItem = {
   section?: 'main' | 'layout' | 'utility';
 };
 
-const NAV_ITEMS: NavItem[] = [
+const PRODUCTION_NAV_ITEMS: NavItem[] = [
   { label: 'Tổng quan', route: '/san-xuat-cat-ep', badge: 'TQ', section: 'main' },
   { label: 'Kế hoạch', route: '/san-xuat-cat-ep/ke-hoach', badge: 'KH', section: 'main' },
   { label: 'Lệnh sản xuất', route: '/san-xuat-cat-ep/lenh-san-xuat', badge: 'LSX', section: 'main' },
@@ -37,23 +38,39 @@ const NAV_ITEMS: NavItem[] = [
   { label: 'Thông tin cá nhân', route: '/san-xuat-cat-ep/thong-tin-ca-nhan', badge: 'CN', section: 'utility' },
 ];
 
+const QUALITY_NAV_ITEMS: NavItem[] = [
+  { label: 'Tổng quan', route: '/chat-luong-moi-ep', badge: 'TQ', section: 'main' },
+  { label: 'Thông tin cá nhân', route: '/chat-luong-moi-ep/thong-tin-ca-nhan', badge: 'CN', section: 'utility' },
+];
+
 const ADMIN_ROUTE = '/san-xuat-cat-ep/admin';
 const LAYOUT_TONG_BTP_ROUTE = '/san-xuat-cat-ep/layout-tong-btp';
 
 export default function Sidebar() {
   const [collapsed, setCollapsed] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [department, setDepartment] = useState<string | null>(null);
   const pathname = usePathname();
   const router = useRouter();
 
   useEffect(() => {
-    getUserRole().then((role) => {
+    Promise.all([getUserRole(), getUserDepartment()]).then(([role, dept]) => {
       setIsAdmin((role || '').trim().toLowerCase() === 'admin');
+      setDepartment(dept);
     });
   }, [pathname]);
 
+  const navItems =
+    department === null
+      ? []
+      : department === 'chat-luong-moi-ep'
+        ? QUALITY_NAV_ITEMS
+        : PRODUCTION_NAV_ITEMS;
+  const departmentLabel =
+    DEPARTMENTS.find((item) => item.value === department)?.label || 'Bộ phận';
+
   const handleNavigate = (route: string) => {
-    if (route === LAYOUT_TONG_BTP_ROUTE) {
+    if (route === LAYOUT_TONG_BTP_ROUTE && department === 'san-xuat-cat-ep') {
       if (pathname === route) {
         router.setParams({ panel: 'history', q: undefined });
       } else {
@@ -84,10 +101,10 @@ export default function Sidebar() {
             <View style={styles.brandDot} />
             <View>
               <Text style={styles.brandTitle} numberOfLines={1}>
-                Cắt Ép
+                {department === 'chat-luong-moi-ep' ? 'Mối ép' : 'Cắt Ép'}
               </Text>
               <Text style={styles.brandSub} numberOfLines={1}>
-                Sản Xuất
+                {department === 'chat-luong-moi-ep' ? 'Chất lượng' : departmentLabel}
               </Text>
             </View>
           </View>
@@ -109,7 +126,7 @@ export default function Sidebar() {
         contentContainerStyle={styles.menuContent}
         showsVerticalScrollIndicator={false}
       >
-        {NAV_ITEMS.map((item) => {
+        {navItems.map((item) => {
           const isActive =
             pathname === item.route ||
             (item.route === '/san-xuat-cat-ep' && pathname === '/san-xuat-cat-ep/');

@@ -1,4 +1,5 @@
 import { saveAuthSession } from '@/lib/auth';
+import { DEPARTMENTS } from '@/lib/departments';
 import { useRouter } from 'expo-router';
 import { useState } from 'react';
 import {
@@ -11,29 +12,10 @@ import {
   View,
 } from 'react-native';
 
-type DepartmentOption = {
-  label: string;
-  value: string;
-  route: '/san-xuat-cat-ep' | '/chat-luong-moi-ep';
-};
-
-const DEPARTMENTS: DepartmentOption[] = [
-  {
-    label: 'Sản Xuất - Cắt ép',
-    value: 'san-xuat-cat-ep',
-    route: '/san-xuat-cat-ep',
-  },
-  {
-    label: 'Chất lượng - Mối ép',
-    value: 'chat-luong-moi-ep',
-    route: '/chat-luong-moi-ep',
-  },
-];
-
 export default function LoginScreen() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [selectedDept, setSelectedDept] = useState<DepartmentOption>(DEPARTMENTS[0]);
+  const [selectedDept, setSelectedDept] = useState<(typeof DEPARTMENTS)[number]>(DEPARTMENTS[0]);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const router = useRouter();

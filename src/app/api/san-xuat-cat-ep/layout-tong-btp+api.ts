@@ -5,7 +5,11 @@ import {
   ensureLayoutBundleCache,
   initDatabase,
 } from '@/lib/db';
-import { authorizeRequest } from '@/lib/server-auth';
+import {
+  authorizeRequest,
+  hasActionPermission,
+  type ProductionAction,
+} from '@/lib/server-auth';
 
 const RESOURCE = 'layout-tong-btp';
 const NO_STORE = { 'Cache-Control': 'no-store' };
@@ -89,16 +93,40 @@ function getView(value: string | null): ViewName | null {
 }
 
 async function getPermissions(username: string, isAdmin: boolean) {
-  if (isAdmin) return { scan: true, delete: true, editOrders: true };
-  const result = await db.execute({
+  if (isAdmin) {
+    return {
+      scanLayout: true,
+      deleteHistory: true,
+      scanHq: true,
+      deleteHq: true,
+      moveUnplannedIn: true,
+      moveUnplannedOut: true,
+      deleteUnplanned: true,
+      moveDefectiveIn: true,
+      moveDefectiveOut: true,
+      deleteDefective: true,
+      editOrders: true,
+      deleteOrders: true,
+    };
+  }
+  const actions = await db.execute({
     sql: 'SELECT action FROM user_permissions WHERE username = ? AND resource = ?',
     args: [username, RESOURCE],
   });
-  const actions = new Set(result.rows.map((row) => String(row.action)));
+  const granted = new Set(actions.rows.map((row) => String(row.action)));
   return {
-    scan: actions.has('add'),
-    delete: actions.has('delete'),
-    editOrders: actions.has('edit'),
+    scanLayout: granted.has('scan_layout'),
+    deleteHistory: granted.has('delete_layout_history'),
+    scanHq: granted.has('scan_hq'),
+    deleteHq: granted.has('delete_hq'),
+    moveUnplannedIn: granted.has('move_unplanned_in'),
+    moveUnplannedOut: granted.has('move_unplanned_out'),
+    deleteUnplanned: granted.has('delete_unplanned'),
+    moveDefectiveIn: granted.has('move_defective_in'),
+    moveDefectiveOut: granted.has('move_defective_out'),
+    deleteDefective: granted.has('delete_defective'),
+    editOrders: granted.has('edit_orders'),
+    deleteOrders: granted.has('delete_orders'),
   };
 }
 
@@ -294,10 +322,10 @@ export async function GET(request: Request) {
 
     if (view === 'history') {
       const filterFields = [
-        ['qr_code', 'qr_code'],
-        ['maday', 'maday'],
-        ['quantity', 'quantity'],
-        ['scanned_at', 'scanned_at'],
+        ['qr_code', 'history.qr_code'],
+        ['maday', 'history.maday'],
+        ['quantity', 'history.quantity'],
+        ['scanned_at', 'history.scanned_at'],
       ] as const;
       const filters = filterFields
         .map(([param, column]) => {
@@ -319,7 +347,7 @@ export async function GET(request: Request) {
       const args: (string | number)[] = filters.map((filter) => `%${escapeLike(filter.value)}%`);
       const allWhere = where.length ? where.join(' AND ') : '1 = 1';
       if (before !== null) {
-        where.push('id < ?');
+        where.push('history.id < ?');
         args.push(Number(before));
       }
 
@@ -327,27 +355,48 @@ export async function GET(request: Request) {
       const [result, totals] = await Promise.all([
         db.execute({
         sql: `
-          SELECT id, qr_code, maday, quantity, scanned_at
-          FROM layout_tong_btp_history
+          SELECT
+            history.id,
+            history.qr_code,
+            history.maday,
+            history.quantity,
+            history.scanned_at,
+            COALESCE(stock.location, '') AS location
+          FROM layout_tong_btp_history history
+          LEFT JOIN layout_tong_btp_inventory stock ON stock.qr_code = history.qr_code
           WHERE ${where.length ? where.join(' AND ') : '1 = 1'}
-          ORDER BY id DESC
+          ORDER BY history.id DESC
           ${loadAll ? '' : `LIMIT ${HISTORY_PAGE_SIZE + 1}`}
         `,
         args,
         }),
         db.execute({
           sql: `
-            SELECT COUNT(*) AS row_count, COALESCE(SUM(quantity), 0) AS total_quantity
-            FROM layout_tong_btp_history
+            SELECT COUNT(*) AS row_count, COALESCE(SUM(history.quantity), 0) AS total_quantity
+            FROM layout_tong_btp_history history
             WHERE ${allWhere}
           `,
           args: filters.map((filter) => `%${escapeLike(filter.value)}%`),
         }),
       ]);
       const historyHasMore = !loadAll && result.rows.length > HISTORY_PAGE_SIZE;
+      const responseRows = loadAll ? result.rows : result.rows.slice(0, HISTORY_PAGE_SIZE);
       return Response.json(
         {
-          rows: loadAll ? result.rows : result.rows.slice(0, HISTORY_PAGE_SIZE),
+          rows: responseRows.map((row) => {
+            const location = String(row.location || '');
+            const locationCanBeDeleted =
+              (location !== STOCK_LOCATIONS.unplanned || permissions.deleteUnplanned) &&
+              (location !== STOCK_LOCATIONS.defective || permissions.deleteDefective);
+            return {
+              id: Number(row.id),
+              qr_code: String(row.qr_code),
+              maday: String(row.maday || ''),
+              quantity: Number(row.quantity),
+              scanned_at: String(row.scanned_at || ''),
+              canDelete: permissions.deleteHistory && locationCanBeDeleted,
+            };
+          }),
           historyHasMore,
           totals: {
             rows: Number(totals.rows[0]?.row_count) || 0,
@@ -511,7 +560,7 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    const authorization = await authorizeRequest(request, RESOURCE, 'add');
+    const authorization = await authorizeRequest(request, RESOURCE);
     if (!authorization.ok) return authorization.response;
     await initDatabase();
     await ensureLayoutBundleCache();
@@ -523,7 +572,55 @@ export async function POST(request: Request) {
     }
 
     const target = String(body?.target || 'layout');
+    if (!['layout', 'hq', 'unplanned', 'defective'].includes(target)) {
+      return Response.json({ error: 'Vị trí tồn kho không hợp lệ' }, { status: 400 });
+    }
     const scannedAt = localTimestamp();
+    const existing =
+      target === 'hq'
+        ? null
+        : await db.execute({
+            sql: 'SELECT maday, quantity, status, location FROM layout_tong_btp_inventory WHERE qr_code = ? LIMIT 1',
+            args: [qrCode],
+          });
+    const existingStock = existing?.rows[0];
+    const existingLocation = String(existingStock?.location || '');
+    const requiredActions: ProductionAction[] = [];
+    if (target === 'hq') {
+      requiredActions.push('scan_hq');
+    } else if (target === 'unplanned') {
+      requiredActions.push('move_unplanned_in');
+      if (existingLocation === STOCK_LOCATIONS.defective) {
+        requiredActions.push('move_defective_out');
+      }
+    } else if (target === 'defective') {
+      requiredActions.push('move_defective_in');
+      if (existingLocation === STOCK_LOCATIONS.unplanned) {
+        requiredActions.push('move_unplanned_out');
+      }
+    } else if (existingLocation === STOCK_LOCATIONS.unplanned) {
+      requiredActions.push('move_unplanned_out');
+    } else if (existingLocation === STOCK_LOCATIONS.defective) {
+      requiredActions.push('move_defective_out');
+    } else {
+      requiredActions.push('scan_layout');
+    }
+    for (const action of requiredActions) {
+      if (
+        !(await hasActionPermission(
+          authorization.actor.username,
+          authorization.actor.isAdmin,
+          RESOURCE,
+          action
+        ))
+      ) {
+        return Response.json(
+          { error: 'Bạn chưa được cấp quyền thực hiện thao tác quét hoặc chuyển tồn kho này' },
+          { status: 403 }
+        );
+      }
+    }
+
     if (target === 'hq') {
       const parsed = parseQrCode(qrCode);
       if (!parsed) {
@@ -579,12 +676,6 @@ export async function POST(request: Request) {
     if (!location) {
       return Response.json({ error: 'Vị trí tồn kho không hợp lệ' }, { status: 400 });
     }
-
-    const existing = await db.execute({
-      sql: 'SELECT maday, quantity, status, location FROM layout_tong_btp_inventory WHERE qr_code = ? LIMIT 1',
-      args: [qrCode],
-    });
-    const existingStock = existing.rows[0];
 
     if (existingStock && String(existingStock.location) === location) {
       return Response.json({ error: `Mã QR đã ở vị trí ${location}` }, { status: 409 });
@@ -703,7 +794,7 @@ export async function POST(request: Request) {
 
 export async function PUT(request: Request) {
   try {
-    const authorization = await authorizeRequest(request, RESOURCE, 'edit');
+    const authorization = await authorizeRequest(request, RESOURCE, 'edit_orders');
     if (!authorization.ok) return authorization.response;
     await initDatabase();
 
@@ -748,13 +839,49 @@ export async function PUT(request: Request) {
 
 export async function DELETE(request: Request) {
   try {
-    const authorization = await authorizeRequest(request, RESOURCE, 'delete');
+    const authorization = await authorizeRequest(request, RESOURCE);
     if (!authorization.ok) return authorization.response;
     await initDatabase();
 
     const url = new URL(request.url);
-    if (url.searchParams.get('target') === 'hq') {
-      const qrCode = (url.searchParams.get('qr_code') || '').trim();
+    const target = url.searchParams.get('target');
+    const requiredActions: ProductionAction[] =
+      target === 'hq'
+        ? ['delete_hq']
+        : target === 'orders'
+          ? ['delete_orders']
+          : ['delete_layout_history'];
+    let deleteQrCode = '';
+    if (target !== 'hq' && target !== 'orders') {
+      deleteQrCode = (url.searchParams.get('qr_code') || '').trim();
+      if (deleteQrCode) {
+        const stock = await db.execute({
+          sql: 'SELECT location FROM layout_tong_btp_inventory WHERE qr_code = ? LIMIT 1',
+          args: [deleteQrCode],
+        });
+        const location = String(stock.rows[0]?.location || '');
+        if (location === STOCK_LOCATIONS.unplanned) requiredActions.push('delete_unplanned');
+        if (location === STOCK_LOCATIONS.defective) requiredActions.push('delete_defective');
+      }
+    }
+    for (const action of requiredActions) {
+      if (
+        !(await hasActionPermission(
+          authorization.actor.username,
+          authorization.actor.isAdmin,
+          RESOURCE,
+          action
+        ))
+      ) {
+        return Response.json(
+          { error: 'Bạn chưa được cấp quyền xóa mục dữ liệu này hoặc vị trí tồn kho liên quan' },
+          { status: 403 }
+        );
+      }
+    }
+
+    if (target === 'hq') {
+      const qrCode = deleteQrCode;
       if (!qrCode) {
         return Response.json({ error: 'Thiếu mã QR BTP HQ cần xóa' }, { status: 400 });
       }
@@ -774,7 +901,7 @@ export async function DELETE(request: Request) {
       ]);
       return Response.json({ ok: true, deletedQr: qrCode }, { headers: NO_STORE });
     }
-    if (url.searchParams.get('target') === 'orders') {
+    if (target === 'orders') {
       await db.execute('DELETE FROM layout_tong_btp_orders');
       return Response.json({ ok: true, deletedOrders: true }, { headers: NO_STORE });
     }

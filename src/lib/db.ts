@@ -20,6 +20,7 @@ const nodeRequire =
 
 let sqliteDb: any = null;
 let tursoClient: ReturnType<typeof createClient> | null = null;
+let layoutPermissionsMigrated = false;
 
 function getLocalSqlite() {
   if (sqliteDb) return sqliteDb;
@@ -354,6 +355,39 @@ export async function initDatabase() {
   if (!userColumns.rows.some((column) => String(column.name) === 'role')) {
     await db.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'");
   }
+  if (!userColumns.rows.some((column) => String(column.name) === 'display_name')) {
+    await db.execute("ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''");
+  }
+  if (!userColumns.rows.some((column) => String(column.name) === 'is_locked')) {
+    await db.execute('ALTER TABLE users ADD COLUMN is_locked INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!userColumns.rows.some((column) => String(column.name) === 'auth_version')) {
+    await db.execute('ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0');
+  }
+  await db.execute(`
+    UPDATE users SET display_name = username
+    WHERE TRIM(display_name) = ''
+  `);
+  await db.execute(`
+    UPDATE users SET department = 'san-xuat-cat-ep'
+    WHERE department = 'san-xuat'
+  `);
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS user_departments (
+      user_id INTEGER NOT NULL,
+      department TEXT NOT NULL,
+      PRIMARY KEY (user_id, department)
+    )
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_user_departments_department
+    ON user_departments (department, user_id)
+  `);
+  await db.execute(`
+    INSERT OR IGNORE INTO user_departments (user_id, department)
+    SELECT id, department FROM users
+    WHERE department IN ('san-xuat-cat-ep', 'chat-luong-moi-ep')
+  `);
   await db.execute(`
     UPDATE users SET role = 'admin'
     WHERE LOWER(username) = 'trannhatluan' AND role <> 'admin'
@@ -367,6 +401,41 @@ export async function initDatabase() {
       PRIMARY KEY (username, resource, action)
     )
   `);
+  if (!layoutPermissionsMigrated) {
+    await db.executeBatch([
+      {
+        sql: `
+          INSERT OR IGNORE INTO user_permissions (username, resource, action)
+          SELECT username, resource, 'scan_layout'
+          FROM user_permissions
+          WHERE resource = 'layout-tong-btp' AND action = 'add'
+        `,
+      },
+      {
+        sql: `
+          INSERT OR IGNORE INTO user_permissions (username, resource, action)
+          SELECT username, resource, 'edit_orders'
+          FROM user_permissions
+          WHERE resource = 'layout-tong-btp' AND action = 'edit'
+        `,
+      },
+      {
+        sql: `
+          INSERT OR IGNORE INTO user_permissions (username, resource, action)
+          SELECT username, resource, 'delete_layout_history'
+          FROM user_permissions
+          WHERE resource = 'layout-tong-btp' AND action = 'delete'
+        `,
+      },
+      {
+        sql: `
+          DELETE FROM user_permissions
+          WHERE resource = 'layout-tong-btp' AND action IN ('add', 'edit', 'delete')
+        `,
+      },
+    ]);
+    layoutPermissionsMigrated = true;
+  }
 
   await db.execute(`
     CREATE TABLE IF NOT EXISTS production_logs (

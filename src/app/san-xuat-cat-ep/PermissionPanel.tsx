@@ -9,7 +9,23 @@ import {
   View,
 } from 'react-native';
 
-type PermissionAction = 'add' | 'edit' | 'delete' | 'delete_old';
+type PermissionAction =
+  | 'add'
+  | 'edit'
+  | 'delete'
+  | 'delete_old'
+  | 'scan_layout'
+  | 'delete_layout_history'
+  | 'scan_hq'
+  | 'delete_hq'
+  | 'move_unplanned_in'
+  | 'move_unplanned_out'
+  | 'move_defective_in'
+  | 'move_defective_out'
+  | 'delete_unplanned'
+  | 'delete_defective'
+  | 'edit_orders'
+  | 'delete_orders';
 type PermissionResource = 'lenh-san-xuat' | 'layout-tong-btp';
 type PermissionUser = {
   username: string;
@@ -37,9 +53,66 @@ const ACTION_OPTIONS: Record<
     },
   ],
   'layout-tong-btp': [
-    { key: 'add', label: 'Quét vào Layout', description: 'Chuyển phiếu chờ vào tồn kho BTP' },
-    { key: 'edit', label: 'Lưu đơn kế hoạch', description: 'Thay thế danh sách đơn kế hoạch' },
-    { key: 'delete', label: 'Xóa tồn / đơn', description: 'Xóa tồn kho hoặc danh sách đơn kế hoạch' },
+    {
+      key: 'scan_layout',
+      label: 'Quét phiếu chờ vào Layout BTP',
+      description: 'Ghi lịch sử Layout, cập nhật tồn kho và xóa khỏi phiếu chờ',
+    },
+    {
+      key: 'delete_layout_history',
+      label: 'Xóa lịch sử quét Layout',
+      description: 'Xóa liên kết tồn kho và khôi phục phiếu chờ; cần thêm quyền xóa vị trí nếu mã đang ở vị trí đặc biệt',
+    },
+    {
+      key: 'scan_hq',
+      label: 'Thêm mã vào BTP HQ',
+      description: 'Cho phép quét mã mới vào tồn kho BTP HQ',
+    },
+    {
+      key: 'delete_hq',
+      label: 'Xóa mã khỏi BTP HQ',
+      description: 'Xóa riêng mã được chọn khỏi tồn kho BTP HQ',
+    },
+    {
+      key: 'move_unplanned_in',
+      label: 'Chuyển tồn vào Không có kế hoạch',
+      description: 'Đổi vị trí mã tồn kho sang Không có kế hoạch',
+    },
+    {
+      key: 'move_unplanned_out',
+      label: 'Chuyển tồn ra khỏi Không có kế hoạch',
+      description: 'Chỉ áp dụng khi quét mã đang ở vị trí Không có kế hoạch vào Layout BTP',
+    },
+    {
+      key: 'delete_unplanned',
+      label: 'Xóa tồn Không có kế hoạch',
+      description: 'Cho phép xóa mã khỏi vị trí này khi xóa lịch sử Layout',
+    },
+    {
+      key: 'move_defective_in',
+      label: 'Chuyển tồn vào Sản phẩm lỗi',
+      description: 'Đổi vị trí mã tồn kho sang Sản phẩm lỗi',
+    },
+    {
+      key: 'move_defective_out',
+      label: 'Chuyển tồn ra khỏi Sản phẩm lỗi',
+      description: 'Chỉ áp dụng khi quét mã đang ở vị trí Sản phẩm lỗi vào Layout BTP',
+    },
+    {
+      key: 'delete_defective',
+      label: 'Xóa tồn Sản phẩm lỗi',
+      description: 'Cho phép xóa mã khỏi vị trí này khi xóa lịch sử Layout',
+    },
+    {
+      key: 'edit_orders',
+      label: 'Thay thế đơn kế hoạch',
+      description: 'Lưu danh sách mã sản phẩm và số lượng mới',
+    },
+    {
+      key: 'delete_orders',
+      label: 'Xóa toàn bộ đơn kế hoạch',
+      description: 'Xóa danh sách đơn đã lưu; không ảnh hưởng tồn kho',
+    },
   ],
 };
 
@@ -121,7 +194,8 @@ export default function PermissionPanel() {
           Phân quyền {resource === 'lenh-san-xuat' ? 'lệnh sản xuất' : 'Layout tổng BTP'}
         </Text>
         <Text style={styles.description}>
-          Người dùng chỉ thực hiện được thao tác được chọn; Admin có toàn quyền.
+          Người dùng chỉ thực hiện được thao tác được chọn; Admin có toàn quyền. Quyền cũ ở Layout
+          được chuyển về quyền cơ bản; BTP HQ, vị trí đặc biệt và xóa đơn cần cấp riêng.
         </Text>
       </View>
 

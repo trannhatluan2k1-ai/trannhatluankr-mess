@@ -39,6 +39,7 @@ type HistoryRow = {
   maday: string;
   quantity: number;
   scanned_at: string;
+  canDelete: boolean;
 };
 type OrderRow = { masp: string; quantity: number; updated_at: string };
 type BundleComponent = {
@@ -55,7 +56,20 @@ type BundleRow = {
   bundleCount: number;
   orderQuantity: number | null;
 };
-type Permissions = { scan: boolean; delete: boolean; editOrders: boolean };
+type Permissions = {
+  scanLayout: boolean;
+  deleteHistory: boolean;
+  scanHq: boolean;
+  deleteHq: boolean;
+  moveUnplannedIn: boolean;
+  moveUnplannedOut: boolean;
+  deleteUnplanned: boolean;
+  moveDefectiveIn: boolean;
+  moveDefectiveOut: boolean;
+  deleteDefective: boolean;
+  editOrders: boolean;
+  deleteOrders: boolean;
+};
 type PlanOrder = { masp: string; quantity: number };
 type Notice = { type: 'ok' | 'error'; text: string };
 type PanelFilters = Record<string, string>;
@@ -313,6 +327,7 @@ function TableHeader({
 function HistoryTableRow({
   row,
   canDelete,
+  showActionColumn,
   confirming,
   onRequestDelete,
   onDelete,
@@ -320,6 +335,7 @@ function HistoryTableRow({
 }: {
   row: HistoryRow;
   canDelete: boolean;
+  showActionColumn: boolean;
   confirming: boolean;
   onRequestDelete: (qrCode: string) => void;
   onDelete: (qrCode: string) => void;
@@ -339,9 +355,9 @@ function HistoryTableRow({
       <Text numberOfLines={1} style={[styles.tableCell, styles.timeColumn]}>
         {row.scanned_at}
       </Text>
-      {canDelete && (
+      {showActionColumn && (
         <View style={styles.actionColumn}>
-          {confirming ? (
+          {canDelete && (confirming ? (
             <View style={styles.confirmActions}>
               <Pressable
                 accessibilityRole="button"
@@ -367,7 +383,7 @@ function HistoryTableRow({
             >
               <Text style={styles.deleteButtonText}>Xóa</Text>
             </Pressable>
-          )}
+          ))}
         </View>
       )}
     </View>
@@ -585,9 +601,18 @@ export default function LayoutTongBtpScreen() {
   const [loadedPanel, setLoadedPanel] = useState<Panel | null>(null);
   const [loadedFilterSignature, setLoadedFilterSignature] = useState('');
   const [permissions, setPermissions] = useState<Permissions>({
-    scan: false,
-    delete: false,
+    scanLayout: false,
+    deleteHistory: false,
+    scanHq: false,
+    deleteHq: false,
+    moveUnplannedIn: false,
+    moveUnplannedOut: false,
+    deleteUnplanned: false,
+    moveDefectiveIn: false,
+    moveDefectiveOut: false,
+    deleteDefective: false,
     editOrders: false,
+    deleteOrders: false,
   });
   const [loading, setLoading] = useState(true);
   const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
@@ -606,6 +631,16 @@ export default function LayoutTongBtpScreen() {
 
   const activeFilters = filters[activePanel];
   const filterSignature = JSON.stringify(activeFilters);
+  const canScanActivePanel =
+    activePanel === 'history'
+      ? permissions.scanLayout || permissions.moveUnplannedOut || permissions.moveDefectiveOut
+      : activePanel === 'hq'
+        ? permissions.scanHq
+        : activePanel === 'unplanned'
+          ? permissions.moveUnplannedIn
+          : activePanel === 'defective'
+            ? permissions.moveDefectiveIn
+            : false;
   const loadPanel = useCallback(async (
     panel: Panel,
     panelFilters: PanelFilters,
@@ -688,6 +723,7 @@ export default function LayoutTongBtpScreen() {
   const dataIsCurrent =
     loadedPanel === activePanel && loadedFilterSignature === filterSignature;
   const currentHistoryRows = dataIsCurrent ? historyRows : [];
+  const hasDeletableHistory = currentHistoryRows.some((row) => row.canDelete);
   const currentInventoryRows =
     dataIsCurrent && activePanel === 'inventory' ? inventoryRows : [];
   const currentHqRows = dataIsCurrent && activePanel === 'hq' ? hqRows : [];
@@ -763,8 +799,8 @@ export default function LayoutTongBtpScreen() {
   const handleScan = async () => {
     const qrCode = (scanInputs[activePanel] || '').trim();
     if (!qrCode || scanning) return;
-    if (!permissions.scan) {
-      setNotice({ type: 'error', text: 'Tài khoản chưa được cấp quyền thêm hoặc chuyển tồn kho.' });
+    if (!canScanActivePanel) {
+      setNotice({ type: 'error', text: 'Tài khoản chưa được cấp quyền cho thao tác quét tại mục này.' });
       return;
     }
     const target = scanTarget[activePanel];
@@ -799,6 +835,10 @@ export default function LayoutTongBtpScreen() {
   };
 
   const handleDeleteHistory = async (qrCode: string) => {
+    if (!permissions.deleteHistory) {
+      setNotice({ type: 'error', text: 'Tài khoản chưa được cấp quyền xóa lịch sử quét Layout.' });
+      return;
+    }
     setNotice(null);
     try {
       const response = await authenticatedFetch(
@@ -824,8 +864,8 @@ export default function LayoutTongBtpScreen() {
   };
 
   const handleDeleteHq = async (qrCode: string) => {
-    if (!permissions.delete) {
-      setNotice({ type: 'error', text: 'Tài khoản chưa được cấp quyền xóa tồn kho.' });
+    if (!permissions.deleteHq) {
+      setNotice({ type: 'error', text: 'Tài khoản chưa được cấp quyền xóa mã BTP HQ.' });
       return;
     }
     if (confirmingHqQr !== qrCode) {
@@ -1148,6 +1188,7 @@ export default function LayoutTongBtpScreen() {
               autoCapitalize="none"
               autoCorrect={false}
               returnKeyType="done"
+              editable={canScanActivePanel && !scanning}
               style={styles.scanInput}
             />
           </View>
@@ -1155,8 +1196,8 @@ export default function LayoutTongBtpScreen() {
         </View>
       ) : null}
 
-      {scannerLabels[activePanel] && !permissions.scan ? (
-        <Text style={styles.permissionHint}>Tài khoản chưa được cấp quyền thêm hoặc chuyển tồn kho.</Text>
+      {scannerLabels[activePanel] && !canScanActivePanel ? (
+        <Text style={styles.permissionHint}>Tài khoản chưa được cấp quyền quét hoặc chuyển tồn kho tại mục này.</Text>
       ) : null}
       <View
         accessibilityLiveRegion="polite"
@@ -1353,11 +1394,11 @@ export default function LayoutTongBtpScreen() {
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                disabled={!permissions.delete}
+                disabled={!permissions.deleteOrders}
                 onPress={() => void handleClearOrders()}
                 style={({ pressed }) => [
                   styles.clearButton,
-                  !permissions.delete && styles.buttonDisabled,
+                  !permissions.deleteOrders && styles.buttonDisabled,
                   pressed && styles.buttonPressed,
                 ]}
               >
@@ -1393,7 +1434,9 @@ export default function LayoutTongBtpScreen() {
                     { label: 'Mã dây', style: styles.madayColumn },
                     { label: 'Số lượng', style: styles.quantityColumn },
                     { label: 'Thời gian', style: styles.timeColumn },
-                    ...(permissions.delete ? [{ label: 'Thao tác', style: styles.actionColumn }] : []),
+                    ...(hasDeletableHistory
+                      ? [{ label: 'Thao tác', style: styles.actionColumn }]
+                      : []),
                   ]}
                 />
               )
@@ -1404,7 +1447,7 @@ export default function LayoutTongBtpScreen() {
                   <Text style={styles.tableCellStrong}>{item.qr_code}</Text>
                   <Text style={styles.tableCell}>Mã dây: {item.maday} · SL: {formatQuantity(item.quantity)}</Text>
                   <Text style={styles.subtleText}>{item.scanned_at}</Text>
-                  {permissions.delete && (
+                  {item.canDelete && (
                     <Pressable
                       accessibilityRole="button"
                       onPress={() =>
@@ -1423,7 +1466,8 @@ export default function LayoutTongBtpScreen() {
               ) : (
                 <HistoryTableRow
                   row={item}
-                  canDelete={permissions.delete}
+                  canDelete={item.canDelete}
+                  showActionColumn={hasDeletableHistory}
                   confirming={confirmingQr === item.qr_code}
                   onRequestDelete={setConfirmingQr}
                   onDelete={handleDeleteHistory}
@@ -1522,7 +1566,7 @@ export default function LayoutTongBtpScreen() {
                     { label: 'Số lượng', style: styles.quantityColumn },
                     { label: 'Vị trí', style: styles.statusColumn },
                     { label: 'Thời gian thêm', style: styles.timeColumn },
-                    ...(permissions.delete ? [{ label: 'Thao tác', style: styles.actionColumn }] : []),
+                    ...(permissions.deleteHq ? [{ label: 'Thao tác', style: styles.actionColumn }] : []),
                   ]}
                 />
               )
@@ -1535,7 +1579,7 @@ export default function LayoutTongBtpScreen() {
                     {item.maday} · SL {formatQuantity(item.quantity)} · BTP HQ
                   </Text>
                   <Text style={styles.subtleText}>{item.scanned_at}</Text>
-                  {permissions.delete && (
+                  {permissions.deleteHq && (
                     confirmingHqQr === item.qr_code ? (
                       <View style={styles.confirmActions}>
                         <Pressable
@@ -1581,7 +1625,7 @@ export default function LayoutTongBtpScreen() {
                   <Text numberOfLines={1} style={[styles.tableCell, styles.timeColumn]}>
                     {item.scanned_at}
                   </Text>
-                  {permissions.delete && (
+                  {permissions.deleteHq && (
                     <View style={styles.actionColumn}>
                       {confirmingHqQr === item.qr_code ? (
                         <View style={styles.confirmActions}>

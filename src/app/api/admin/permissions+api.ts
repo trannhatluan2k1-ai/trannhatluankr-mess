@@ -5,7 +5,20 @@ const RESOURCES = ['lenh-san-xuat', 'layout-tong-btp'] as const;
 type PermissionResource = (typeof RESOURCES)[number];
 const ACTIONS_BY_RESOURCE = {
   'lenh-san-xuat': ['add', 'edit', 'delete', 'delete_old'],
-  'layout-tong-btp': ['add', 'edit', 'delete'],
+  'layout-tong-btp': [
+    'scan_layout',
+    'delete_layout_history',
+    'scan_hq',
+    'delete_hq',
+    'move_unplanned_in',
+    'move_unplanned_out',
+    'move_defective_in',
+    'move_defective_out',
+    'delete_unplanned',
+    'delete_defective',
+    'edit_orders',
+    'delete_orders',
+  ],
 } as const;
 type PermissionAction = (typeof ACTIONS_BY_RESOURCE)[PermissionResource][number];
 const NO_STORE = { 'Cache-Control': 'no-store' };
@@ -29,9 +42,11 @@ export async function GET(request: Request) {
     const [usersResult, permissionsResult] = await Promise.all([
       db.execute({
         sql: `
-          SELECT username, role FROM users
-          WHERE department = ?
-          ORDER BY LOWER(username)
+          SELECT DISTINCT u.username, u.role
+          FROM users u
+          JOIN user_departments ud ON ud.user_id = u.id
+          WHERE ud.department = ?
+          ORDER BY LOWER(u.username)
         `,
         args: ['san-xuat-cat-ep'],
       }),
@@ -101,8 +116,9 @@ export async function PUT(request: Request) {
     }
     const user = await db.execute({
       sql: `
-        SELECT username, role FROM users
-        WHERE LOWER(username) = LOWER(?) AND department = ?
+        SELECT u.username, u.role FROM users u
+        JOIN user_departments ud ON ud.user_id = u.id
+        WHERE LOWER(u.username) = LOWER(?) AND ud.department = ?
         LIMIT 1
       `,
       args: [username, 'san-xuat-cat-ep'],
