@@ -38,6 +38,7 @@ type HistoryRow = {
   qr_code: string;
   maday: string;
   quantity: number;
+  status: string;
   scanned_at: string;
   canDelete: boolean;
 };
@@ -60,6 +61,7 @@ type Permissions = {
   scanLayout: boolean;
   deleteHistory: boolean;
   scanHq: boolean;
+  scanHqComplete: boolean;
   deleteHq: boolean;
   moveUnplannedIn: boolean;
   moveUnplannedOut: boolean;
@@ -74,6 +76,7 @@ type PlanOrder = { masp: string; quantity: number };
 type Notice = { type: 'ok' | 'error'; text: string };
 type PanelFilters = Record<string, string>;
 type PanelTotals = { rows: number; quantity: number };
+type PageCursor = { scannedAt: string; qrCode: string } | { masp: string };
 
 const EMPTY_TOTALS: PanelTotals = { rows: 0, quantity: 0 };
 const PANEL_FILTER_FIELDS: Record<
@@ -84,6 +87,7 @@ const PANEL_FILTER_FIELDS: Record<
     { key: 'qr_code', label: 'Mã QR', placeholder: 'Lọc mã QR' },
     { key: 'maday', label: 'Mã dây', placeholder: 'Lọc mã dây' },
     { key: 'quantity', label: 'Số lượng', placeholder: 'Lọc số lượng' },
+    { key: 'status', label: 'Trạng thái', placeholder: 'Lọc trạng thái' },
     { key: 'scanned_at', label: 'Thời gian', placeholder: 'Lọc thời gian' },
   ],
   inventory: [
@@ -113,6 +117,7 @@ const PANEL_FILTER_FIELDS: Record<
     { key: 'qr_code', label: 'Mã QR', placeholder: 'Lọc mã QR' },
     { key: 'maday', label: 'Mã dây', placeholder: 'Lọc mã dây' },
     { key: 'quantity', label: 'Số lượng', placeholder: 'Lọc số lượng' },
+    { key: 'status', label: 'Trạng thái', placeholder: 'Lọc trạng thái' },
     { key: 'scanned_at', label: 'Thời gian', placeholder: 'Lọc thời gian' },
   ],
   unplanned: [
@@ -193,12 +198,13 @@ function getPanelTableData(
 ): TableData {
   if (panel === 'history') {
     return {
-      headers: ['STT', 'Mã QR', 'Mã dây', 'Số lượng', 'Thời gian quét'],
+      headers: ['STT', 'Mã QR', 'Mã dây', 'Số lượng', 'Trạng thái', 'Thời gian quét'],
       rows: historyRows.map((row, index) => [
         index + 1,
         cell(row.qr_code),
         cell(row.maday),
         row.quantity,
+        cell(row.status),
         cell(row.scanned_at),
       ]),
     };
@@ -219,12 +225,13 @@ function getPanelTableData(
   }
   if (panel === 'hq') {
     return {
-      headers: ['STT', 'Mã QR', 'Mã dây', 'Số lượng', 'Vị trí', 'Thời gian thêm'],
+      headers: ['STT', 'Mã QR', 'Mã dây', 'Số lượng', 'Trạng thái', 'Vị trí', 'Thời gian thêm'],
       rows: hqRows.map((row, index) => [
         index + 1,
         cell(row.qr_code),
         cell(row.maday),
         row.quantity,
+        cell(row.status),
         'BTP HQ',
         cell(row.scanned_at),
       ]),
@@ -352,6 +359,16 @@ function HistoryTableRow({
       <Text numberOfLines={1} style={[styles.tableCell, styles.quantityColumn]}>
         {formatQuantity(row.quantity)}
       </Text>
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.tableCell,
+          styles.statusColumn,
+          row.status === 'Hoàn thành' ? styles.statusDone : styles.statusWaiting,
+        ]}
+      >
+        {row.status}
+      </Text>
       <Text numberOfLines={1} style={[styles.tableCell, styles.timeColumn]}>
         {row.scanned_at}
       </Text>
@@ -407,7 +424,9 @@ function InventoryTableRow({ row }: { row: InventoryRow }) {
         style={[
           styles.tableCellStrong,
           styles.statusColumn,
-          row.status === 'Hoàn thành' ? styles.statusDone : styles.statusWaiting,
+          row.status === 'Hoàn thành' || row.status === 'Hoàn thành gia công Grommet'
+            ? styles.statusDone
+            : styles.statusWaiting,
         ]}
       >
         {row.status}
@@ -573,7 +592,6 @@ export default function LayoutTongBtpScreen() {
   const activePanel = PANEL_OPTIONS.find((option) => option.key === panelParam)?.key ?? 'history';
   const scanTarget: Record<string, string> = {
     history: 'layout',
-    hq: 'hq',
     unplanned: 'unplanned',
     defective: 'defective',
   };
@@ -583,9 +601,12 @@ export default function LayoutTongBtpScreen() {
   const historyRowsRef = useRef<HistoryRow[]>([]);
 
   const [scanInputs, setScanInputs] = useState<Record<string, string>>({});
+  const [hqScanMode, setHqScanMode] = useState<'pending' | 'complete'>('pending');
   const [planText, setPlanText] = useState('');
   const [historyRows, setHistoryRows] = useState<HistoryRow[]>([]);
   const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [panelHasMore, setPanelHasMore] = useState<Partial<Record<Panel, boolean>>>({});
+  const [panelCursors, setPanelCursors] = useState<Partial<Record<Panel, PageCursor>>>({});
   const [inventoryRows, setInventoryRows] = useState<InventoryRow[]>([]);
   const [hqRows, setHqRows] = useState<InventoryRow[]>([]);
   const [unplannedRows, setUnplannedRows] = useState<InventoryRow[]>([]);
@@ -604,6 +625,7 @@ export default function LayoutTongBtpScreen() {
     scanLayout: false,
     deleteHistory: false,
     scanHq: false,
+    scanHqComplete: false,
     deleteHq: false,
     moveUnplannedIn: false,
     moveUnplannedOut: false,
@@ -616,6 +638,7 @@ export default function LayoutTongBtpScreen() {
   });
   const [loading, setLoading] = useState(true);
   const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
+  const [loadingMorePanel, setLoadingMorePanel] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [savingPlan, setSavingPlan] = useState(false);
   const [copying, setCopying] = useState(false);
@@ -635,7 +658,9 @@ export default function LayoutTongBtpScreen() {
     activePanel === 'history'
       ? permissions.scanLayout || permissions.moveUnplannedOut || permissions.moveDefectiveOut
       : activePanel === 'hq'
-        ? permissions.scanHq
+        ? hqScanMode === 'complete'
+          ? permissions.scanHqComplete
+          : permissions.scanHq
         : activePanel === 'unplanned'
           ? permissions.moveUnplannedIn
           : activePanel === 'defective'
@@ -644,12 +669,21 @@ export default function LayoutTongBtpScreen() {
   const loadPanel = useCallback(async (
     panel: Panel,
     panelFilters: PanelFilters,
-    appendHistory = false
+    appendPage = false,
+    pageCursor?: PageCursor
   ) => {
     const id = ++requestId.current;
     setLoading(true);
     setTotals(EMPTY_TOTALS);
-    if (panel === 'bundles' || panel === 'total') {
+    if (!appendPage) {
+      setPanelHasMore((current) => ({ ...current, [panel]: false }));
+      setPanelCursors((current) => {
+        const next = { ...current };
+        delete next[panel];
+        return next;
+      });
+    }
+    if (!appendPage && (panel === 'bundles' || panel === 'total')) {
       setBundleRows([]);
       setBundleRowsPanel(panel);
       setBundleRowsQuery(JSON.stringify(panelFilters));
@@ -659,10 +693,19 @@ export default function LayoutTongBtpScreen() {
       Object.entries(panelFilters).forEach(([key, value]) => {
         if (value.trim()) params.set(key, value.trim());
       });
-      if (panel === 'history' && appendHistory) {
+      if (panel === 'history' && appendPage) {
         const cursor = historyRowsRef.current[historyRowsRef.current.length - 1]?.id;
         if (cursor === undefined) return;
         params.set('before', String(cursor));
+      }
+      if (appendPage && panel !== 'history') {
+        const cursor = pageCursor;
+        if (cursor && 'masp' in cursor) {
+          params.set('cursor_masp', cursor.masp);
+        } else if (cursor) {
+          params.set('cursor_time', cursor.scannedAt);
+          params.set('cursor_qr', cursor.qrCode);
+        }
       }
       const response = await authenticatedFetch(`${API_URL}?${params.toString()}`, {
         cache: 'no-store',
@@ -680,18 +723,44 @@ export default function LayoutTongBtpScreen() {
       setTotalsFilterSignature(JSON.stringify(panelFilters));
       if (panel === 'history') {
         const nextRows: HistoryRow[] = Array.isArray(data.rows) ? data.rows : [];
-        const rows = appendHistory ? [...historyRowsRef.current, ...nextRows] : nextRows;
+        const rows = appendPage ? [...historyRowsRef.current, ...nextRows] : nextRows;
         historyRowsRef.current = rows;
         setHistoryRows(rows);
         setHistoryHasMore(Boolean(data.historyHasMore));
       }
-      if (panel === 'inventory') setInventoryRows(Array.isArray(data.rows) ? data.rows : []);
-      if (panel === 'hq') setHqRows(Array.isArray(data.rows) ? data.rows : []);
-      if (panel === 'unplanned') setUnplannedRows(Array.isArray(data.rows) ? data.rows : []);
-      if (panel === 'defective') setDefectiveRows(Array.isArray(data.rows) ? data.rows : []);
-      if (panel === 'orders') setOrderRows(Array.isArray(data.rows) ? data.rows : []);
+      if (
+        panel !== 'history' &&
+        ['inventory', 'hq', 'unplanned', 'defective', 'orders', 'bundles', 'total'].includes(panel)
+      ) {
+        setPanelHasMore((current) => ({ ...current, [panel]: Boolean(data.hasMore) }));
+        setPanelCursors((current) => ({
+          ...current,
+          [panel]: data.nextCursor || undefined,
+        }));
+      }
+      if (panel === 'inventory') {
+        const rows = Array.isArray(data.rows) ? data.rows : [];
+        setInventoryRows((current) => (appendPage ? [...current, ...rows] : rows));
+      }
+      if (panel === 'hq') {
+        const rows = Array.isArray(data.rows) ? data.rows : [];
+        setHqRows((current) => (appendPage ? [...current, ...rows] : rows));
+      }
+      if (panel === 'unplanned') {
+        const rows = Array.isArray(data.rows) ? data.rows : [];
+        setUnplannedRows((current) => (appendPage ? [...current, ...rows] : rows));
+      }
+      if (panel === 'defective') {
+        const rows = Array.isArray(data.rows) ? data.rows : [];
+        setDefectiveRows((current) => (appendPage ? [...current, ...rows] : rows));
+      }
+      if (panel === 'orders') {
+        const rows = Array.isArray(data.rows) ? data.rows : [];
+        setOrderRows((current) => (appendPage ? [...current, ...rows] : rows));
+      }
       if (panel === 'bundles' || panel === 'total') {
-        setBundleRows(Array.isArray(data.rows) ? data.rows : []);
+        const rows = Array.isArray(data.rows) ? data.rows : [];
+        setBundleRows((current) => (appendPage ? [...current, ...rows] : rows));
         setBundleRowsPanel(panel);
         setBundleRowsQuery(JSON.stringify(panelFilters));
       }
@@ -796,6 +865,16 @@ export default function LayoutTongBtpScreen() {
     }
   };
 
+  const loadMorePanel = async () => {
+    if (!panelHasMore[activePanel] || loadingMorePanel) return;
+    setLoadingMorePanel(true);
+    try {
+      await loadPanel(activePanel, filters[activePanel], true, panelCursors[activePanel]);
+    } finally {
+      setLoadingMorePanel(false);
+    }
+  };
+
   const handleScan = async () => {
     const qrCode = (scanInputs[activePanel] || '').trim();
     if (!qrCode || scanning) return;
@@ -803,8 +882,14 @@ export default function LayoutTongBtpScreen() {
       setNotice({ type: 'error', text: 'Tài khoản chưa được cấp quyền cho thao tác quét tại mục này.' });
       return;
     }
-    const target = scanTarget[activePanel];
+    const target =
+      activePanel === 'hq'
+        ? hqScanMode === 'complete'
+          ? 'hq_complete'
+          : 'hq'
+        : scanTarget[activePanel];
     if (!target) return;
+    setScanInputs((previous) => ({ ...previous, [activePanel]: '' }));
     setScanning(true);
     setNotice(null);
     try {
@@ -818,7 +903,6 @@ export default function LayoutTongBtpScreen() {
         setNotice({ type: 'error', text: data.error || 'Không thể xử lý mã quét.' });
         return;
       }
-      setScanInputs((previous) => ({ ...previous, [activePanel]: '' }));
       setNotice({
         type: 'ok',
         text: data.moved
@@ -897,6 +981,7 @@ export default function LayoutTongBtpScreen() {
       let copyBundleRows = currentBundleRows;
       if (activePanel === 'bundles' || activePanel === 'total') {
         const params = new URLSearchParams({ view: activePanel, include_details: '1' });
+        params.set('all', '1');
         Object.entries(filters[activePanel]).forEach(([key, value]) => {
           if (value.trim()) params.set(key, value.trim());
         });
@@ -996,6 +1081,7 @@ export default function LayoutTongBtpScreen() {
         if (activePanel === 'bundles' || activePanel === 'total') {
           params.set('include_details', '1');
         }
+        params.set('all', '1');
         Object.entries(filters[activePanel]).forEach(([key, value]) => {
           if (value.trim()) params.set(key, value.trim());
         });
@@ -1130,7 +1216,7 @@ export default function LayoutTongBtpScreen() {
   };
   const scannerLabels: Partial<Record<Panel, string>> = {
     history: 'Quét vào vị trí Layout BTP',
-    hq: 'Quét thêm tồn kho BTP HQ',
+    hq: hqScanMode === 'complete' ? 'Quét BTP HQ · Hoàn thành' : 'Quét thêm tồn kho BTP HQ',
     unplanned: 'Quét chuyển đến Tồn kho không có kế hoạch',
     defective: 'Quét chuyển đến Sản phẩm lỗi',
   };
@@ -1151,6 +1237,24 @@ export default function LayoutTongBtpScreen() {
       : activePanel === 'unplanned'
         ? currentUnplannedRows
         : currentDefectiveRows;
+  const panelPaginationFooter = panelHasMore[activePanel] ? (
+    <Pressable
+      accessibilityRole="button"
+      disabled={loadingMorePanel}
+      onPress={() => void loadMorePanel()}
+      style={({ pressed }) => [
+        styles.loadMoreButton,
+        pressed && styles.buttonPressed,
+        loadingMorePanel && styles.buttonDisabled,
+      ]}
+    >
+      {loadingMorePanel ? (
+        <ActivityIndicator color="#2563eb" />
+      ) : (
+        <Text style={styles.loadMoreText}>Tải thêm 100 dòng</Text>
+      )}
+    </Pressable>
+  ) : undefined;
 
   return (
     <View style={[styles.container, compact && styles.containerCompact]}>
@@ -1169,6 +1273,32 @@ export default function LayoutTongBtpScreen() {
       {scannerLabels[activePanel] ? (
         <View style={styles.scanCard}>
           <View style={styles.scanInputWrap}>
+            {activePanel === 'hq' ? (
+              <View style={styles.hqScanModes}>
+                {[
+                  { value: 'pending', label: 'Quét theo Gia công' },
+                  { value: 'complete', label: 'Quét Hoàn thành' },
+                ].map((mode) => {
+                  const selected = hqScanMode === mode.value;
+                  return (
+                    <Pressable
+                      key={mode.value}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      onPress={() => {
+                        setHqScanMode(mode.value as 'pending' | 'complete');
+                        setNotice(null);
+                      }}
+                      style={[styles.hqScanMode, selected && styles.hqScanModeActive]}
+                    >
+                      <Text style={[styles.hqScanModeText, selected && styles.hqScanModeTextActive]}>
+                        {mode.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : null}
             <Text style={styles.fieldLabel}>{scannerLabels[activePanel]} · quét QR rồi nhấn Enter</Text>
             <TextInput
               ref={scanInputRef}
@@ -1179,7 +1309,9 @@ export default function LayoutTongBtpScreen() {
               onSubmitEditing={() => void handleScan()}
               placeholder={
                 activePanel === 'hq'
-                  ? 'Quét mã QR mã dây/lô/số lượng vào BTP HQ'
+                  ? hqScanMode === 'complete'
+                    ? 'Quét mã mới vào BTP HQ với trạng thái Hoàn thành'
+                    : 'Quét mã mới vào BTP HQ; trạng thái lấy theo Gia công'
                   : activePanel === 'history'
                     ? 'Quét phiếu chờ hoặc QR đang ở vị trí khác'
                     : `Quét QR đang có trong tồn kho để chuyển vị trí`
@@ -1261,7 +1393,7 @@ export default function LayoutTongBtpScreen() {
                     : activePanel === 'orders'
                       ? 'Dán hai cột Mã SP và Số lượng từ Excel; lưu sẽ thay thế toàn bộ danh sách cũ.'
                       : activePanel === 'hq'
-                        ? 'Chỉ thêm QR chưa có trong lịch sử in phiếu; tồn này được cộng vào Thống kê bộ.'
+                        ? 'Chỉ nhận mã chưa trùng dữ liệu in phiếu hoặc tồn kho. Trạng thái thường lấy theo Gia công trong Sublist; chế độ Hoàn thành ghi đè trạng thái.'
                         : 'Quét QR đang có trong tồn kho để chuyển vị trí; không tạo thêm số lượng.'}
             </Text>
           </View>
@@ -1433,6 +1565,7 @@ export default function LayoutTongBtpScreen() {
                     { label: 'Mã QR', style: styles.qrColumn },
                     { label: 'Mã dây', style: styles.madayColumn },
                     { label: 'Số lượng', style: styles.quantityColumn },
+                    { label: 'Trạng thái', style: styles.statusColumn },
                     { label: 'Thời gian', style: styles.timeColumn },
                     ...(hasDeletableHistory
                       ? [{ label: 'Thao tác', style: styles.actionColumn }]
@@ -1446,6 +1579,9 @@ export default function LayoutTongBtpScreen() {
                 <View style={styles.mobileDataCard}>
                   <Text style={styles.tableCellStrong}>{item.qr_code}</Text>
                   <Text style={styles.tableCell}>Mã dây: {item.maday} · SL: {formatQuantity(item.quantity)}</Text>
+                  <Text style={item.status === 'Hoàn thành' ? styles.statusDone : styles.statusWaiting}>
+                    {item.status}
+                  </Text>
                   <Text style={styles.subtleText}>{item.scanned_at}</Text>
                   {item.canDelete && (
                     <Pressable
@@ -1538,6 +1674,7 @@ export default function LayoutTongBtpScreen() {
                 <InventoryTableRow row={item} />
               )
             }
+            ListFooterComponent={panelPaginationFooter}
             contentContainerStyle={styles.listContent}
             ListEmptyComponent={
               <Text style={styles.emptyText}>
@@ -1564,6 +1701,7 @@ export default function LayoutTongBtpScreen() {
                     { label: 'Mã QR', style: styles.qrColumn },
                     { label: 'Mã dây', style: styles.madayColumn },
                     { label: 'Số lượng', style: styles.quantityColumn },
+                    { label: 'Trạng thái', style: styles.statusColumn },
                     { label: 'Vị trí', style: styles.statusColumn },
                     { label: 'Thời gian thêm', style: styles.timeColumn },
                     ...(permissions.deleteHq ? [{ label: 'Thao tác', style: styles.actionColumn }] : []),
@@ -1575,9 +1713,11 @@ export default function LayoutTongBtpScreen() {
               compact ? (
                 <View style={styles.mobileDataCard}>
                   <Text style={styles.tableCellStrong}>{item.qr_code}</Text>
-                  <Text style={styles.tableCell}>
-                    {item.maday} · SL {formatQuantity(item.quantity)} · BTP HQ
+                  <Text style={styles.tableCell}>{item.maday} · SL {formatQuantity(item.quantity)}</Text>
+                  <Text style={item.status === 'Chờ gia công' ? styles.statusWaiting : styles.statusDone}>
+                    {item.status}
                   </Text>
+                  <Text style={styles.subtleText}>Vị trí: BTP HQ</Text>
                   <Text style={styles.subtleText}>{item.scanned_at}</Text>
                   {permissions.deleteHq && (
                     confirmingHqQr === item.qr_code ? (
@@ -1619,6 +1759,16 @@ export default function LayoutTongBtpScreen() {
                   <Text numberOfLines={1} style={[styles.tableCell, styles.quantityColumn]}>
                     {formatQuantity(item.quantity)}
                   </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.tableCell,
+                      styles.statusColumn,
+                      item.status === 'Chờ gia công' ? styles.statusWaiting : styles.statusDone,
+                    ]}
+                  >
+                    {item.status}
+                  </Text>
                   <Text numberOfLines={1} style={[styles.tableCell, styles.statusColumn]}>
                     BTP HQ
                   </Text>
@@ -1658,6 +1808,7 @@ export default function LayoutTongBtpScreen() {
                 </View>
               )
             }
+            ListFooterComponent={panelPaginationFooter}
             contentContainerStyle={styles.listContent}
             ListEmptyComponent={
               <Text style={styles.emptyText}>
@@ -1692,6 +1843,7 @@ export default function LayoutTongBtpScreen() {
                 <OrderTableRow row={item} />
               )
             }
+            ListFooterComponent={panelPaginationFooter}
             contentContainerStyle={styles.listContent}
             ListEmptyComponent={
               <Text style={styles.emptyText}>
@@ -1711,6 +1863,7 @@ export default function LayoutTongBtpScreen() {
             windowSize={7}
             removeClippedSubviews={Platform.OS !== 'web'}
             contentContainerStyle={styles.bundleListContent}
+            ListFooterComponent={panelPaginationFooter}
             ListEmptyComponent={
               <Text style={styles.emptyText}>
                 {loading || !bundleRowsAreCurrent
@@ -1852,6 +2005,33 @@ const styles = StyleSheet.create({
   scanInputWrap: {
     flex: 1,
     gap: 5,
+  },
+  hqScanModes: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  hqScanMode: {
+    minHeight: 32,
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    borderRadius: 7,
+    backgroundColor: '#ffffff',
+  },
+  hqScanModeActive: {
+    borderColor: '#2563eb',
+    backgroundColor: '#eff6ff',
+  },
+  hqScanModeText: {
+    color: '#475569',
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  hqScanModeTextActive: {
+    color: '#1d4ed8',
+    fontWeight: '700',
   },
   fieldLabel: {
     color: '#334155',

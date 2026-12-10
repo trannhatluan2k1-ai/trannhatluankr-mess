@@ -4,6 +4,7 @@ import {
   getLayoutBundleCacheRefreshStatements,
   ensureLayoutBundleCache,
   initDatabase,
+  type DbRow,
 } from '@/lib/db';
 import {
   authorizeRequest,
@@ -14,6 +15,7 @@ import {
 const RESOURCE = 'layout-tong-btp';
 const NO_STORE = { 'Cache-Control': 'no-store' };
 const HISTORY_PAGE_SIZE = 50;
+const DATA_PAGE_SIZE = 100;
 const PENDING_COLUMNS = [
   'tensanpham',
   'daydien',
@@ -98,6 +100,7 @@ async function getPermissions(username: string, isAdmin: boolean) {
       scanLayout: true,
       deleteHistory: true,
       scanHq: true,
+      scanHqComplete: true,
       deleteHq: true,
       moveUnplannedIn: true,
       moveUnplannedOut: true,
@@ -118,6 +121,7 @@ async function getPermissions(username: string, isAdmin: boolean) {
     scanLayout: granted.has('scan_layout'),
     deleteHistory: granted.has('delete_layout_history'),
     scanHq: granted.has('scan_hq'),
+    scanHqComplete: granted.has('scan_hq_complete'),
     deleteHq: granted.has('delete_hq'),
     moveUnplannedIn: granted.has('move_unplanned_in'),
     moveUnplannedOut: granted.has('move_unplanned_out'),
@@ -127,6 +131,26 @@ async function getPermissions(username: string, isAdmin: boolean) {
     deleteDefective: granted.has('delete_defective'),
     editOrders: granted.has('edit_orders'),
     deleteOrders: granted.has('delete_orders'),
+  };
+}
+
+async function getCachedTotals(source: string, location?: string) {
+  const result = await db.execute({
+    sql: `
+      SELECT COALESCE(SUM(row_count), 0) AS row_count,
+             COALESCE(SUM(total_quantity), 0) AS total_quantity
+      FROM layout_tong_btp_totals
+      WHERE source = ?${location === undefined ? '' : ' AND location = ?'}
+    `,
+    args: location === undefined ? [source] : [source, location],
+  });
+  return {
+    rows: [
+      {
+        row_count: Number(result.rows[0]?.row_count) || 0,
+        total_quantity: Number(result.rows[0]?.total_quantity) || 0,
+      },
+    ],
   };
 }
 
@@ -164,7 +188,26 @@ async function getBundleRows(
     args.push(exactMasp);
   }
   const where = clauses.join(' AND ');
-  const summaryQuery = {
+  const cursorMasp = exactMasp === undefined ? (filters.get('cursor_masp') || '').trim() : '';
+  const pageClauses = [...clauses];
+  const pageArgs = [...args];
+  if (cursorMasp) {
+    pageClauses.push('s.masp_key > ?');
+    pageArgs.push(cursorMasp.toLowerCase());
+  }
+  const paginated = exactMasp === undefined && filters.get('all') !== '1';
+  const keysQuery = {
+    sql: `
+      SELECT s.masp_key
+      FROM layout_tong_btp_bundle_summary s
+      LEFT JOIN layout_tong_btp_orders o ON LOWER(TRIM(o.masp)) = s.masp_key
+      WHERE ${pageClauses.join(' AND ')}
+      ORDER BY s.masp_key
+      ${paginated ? `LIMIT ${DATA_PAGE_SIZE + 1}` : ''}
+    `,
+    args: pageArgs,
+  };
+  const componentQuery = (keys: string[]) => ({
     sql: `
       SELECT
         s.masp_key,
@@ -183,19 +226,47 @@ async function getBundleRows(
         ON c.scope = s.scope AND c.masp_key = s.masp_key
       LEFT JOIN layout_tong_btp_orders o
         ON LOWER(TRIM(o.masp)) = s.masp_key
-      WHERE ${where}
-      ORDER BY LOWER(s.masp), LOWER(c.maday)
+      WHERE s.scope = ? AND s.masp_key IN (${keys.map(() => '?').join(', ')})
+      ORDER BY s.masp_key, LOWER(c.maday)
     `,
-    args,
+    args: [scope, ...keys],
+  });
+  const loadComponents = async (keys: string[]) => {
+    const rows: DbRow[] = [];
+    for (let offset = 0; offset < keys.length; offset += 500) {
+      const batch = keys.slice(offset, offset + 500);
+      const result = await db.execute(componentQuery(batch));
+      rows.push(...result.rows);
+    }
+    return { rows };
   };
+  let pageKeys: string[];
+  let hasMore = false;
   let result: Awaited<ReturnType<typeof db.execute>>;
   try {
-    result = await db.execute(summaryQuery);
+    const keyResult = await db.execute(keysQuery);
+    const candidates = keyResult.rows.map((row) => String(row.masp_key));
+    hasMore = paginated && candidates.length > DATA_PAGE_SIZE;
+    pageKeys = paginated ? candidates.slice(0, DATA_PAGE_SIZE) : candidates;
+    result = pageKeys.length ? await loadComponents(pageKeys) : { rows: [] };
   } catch (error) {
     console.error('Layout bundle cache read failed; rebuilding cache:', error);
     await db.executeBatch(getLayoutBundleCacheRebuildStatements());
-    result = await db.execute(summaryQuery);
+    const keyResult = await db.execute(keysQuery);
+    const candidates = keyResult.rows.map((row) => String(row.masp_key));
+    hasMore = paginated && candidates.length > DATA_PAGE_SIZE;
+    pageKeys = paginated ? candidates.slice(0, DATA_PAGE_SIZE) : candidates;
+    result = pageKeys.length ? await loadComponents(pageKeys) : { rows: [] };
   }
+  const totalsResult = await db.execute({
+    sql: `
+      SELECT COUNT(*) AS row_count, COALESCE(SUM(s.bundle_count), 0) AS total_quantity
+      FROM layout_tong_btp_bundle_summary s
+      LEFT JOIN layout_tong_btp_orders o ON LOWER(TRIM(o.masp)) = s.masp_key
+      WHERE ${where}
+    `,
+    args,
+  });
 
   const grouped = new Map<
     string,
@@ -253,14 +324,21 @@ async function getBundleRows(
         sql: `
           SELECT
             LOWER(TRIM(maday)) AS maday_key,
-            SUM(CASE WHEN status = 'Chờ gia công' THEN 0 ELSE quantity END) AS completed_quantity,
-            SUM(CASE WHEN status = 'Chờ gia công' THEN quantity ELSE 0 END) AS incomplete_quantity
-          FROM layout_tong_btp_inventory
-          WHERE location <> 'Sản phẩm lỗi'
-            AND LOWER(TRIM(maday)) IN (${batch.map(() => '?').join(', ')})
+            SUM(CASE WHEN status IN ('Chờ gia công', 'Gia công Grommet') THEN 0 ELSE quantity END) AS completed_quantity,
+            SUM(CASE WHEN status IN ('Chờ gia công', 'Gia công Grommet') THEN quantity ELSE 0 END) AS incomplete_quantity
+          FROM (
+            SELECT maday, quantity, status
+            FROM layout_tong_btp_inventory
+            WHERE location <> 'Sản phẩm lỗi'
+              AND LOWER(TRIM(maday)) IN (${batch.map(() => '?').join(', ')})
+            UNION ALL
+            SELECT maday, quantity, status
+            FROM layout_tong_btp_hq
+            WHERE LOWER(TRIM(maday)) IN (${batch.map(() => '?').join(', ')})
+          ) stock
           GROUP BY LOWER(TRIM(maday))
         `,
-        args: batch,
+        args: [...batch, ...batch],
       });
       for (const item of result.rows) {
         statusByMaday.set(String(item.maday_key), {
@@ -273,7 +351,7 @@ async function getBundleRows(
     for (const product of rows) {
       for (const item of product.madays) {
         const status = statusByMaday.get(item.madayKey);
-        item.completedQuantity = (status?.completedQuantity || 0) + item.hqQuantity;
+        item.completedQuantity = status?.completedQuantity || 0;
         item.incompleteQuantity =
           (status?.incompleteQuantity || 0) +
           (scope === 'total' ? item.pendingQuantity : 0);
@@ -296,8 +374,10 @@ async function getBundleRows(
   }));
   return {
     rows: responseRows,
-    totalQuantity: responseRows.reduce((total, row) => total + row.bundleCount, 0),
-    rowCount: responseRows.length,
+    totalQuantity: Number(totalsResult.rows[0]?.total_quantity) || 0,
+    rowCount: Number(totalsResult.rows[0]?.row_count) || 0,
+    hasMore,
+    nextCursor: hasMore && pageKeys.length > 0 ? { masp: pageKeys[pageKeys.length - 1] } : null,
   };
 }
 
@@ -325,6 +405,7 @@ export async function GET(request: Request) {
         ['qr_code', 'history.qr_code'],
         ['maday', 'history.maday'],
         ['quantity', 'history.quantity'],
+        ['status', 'history.status'],
         ['scanned_at', 'history.scanned_at'],
       ] as const;
       const filters = filterFields
@@ -352,6 +433,17 @@ export async function GET(request: Request) {
       }
 
       const loadAll = url.searchParams.get('all') === '1';
+      const totalsQuery =
+        filters.length === 0
+          ? getCachedTotals('history')
+          : db.execute({
+              sql: `
+                SELECT COUNT(*) AS row_count, COALESCE(SUM(quantity), 0) AS total_quantity
+                FROM layout_tong_btp_history history
+                WHERE ${allWhere}
+              `,
+              args: filters.map((filter) => `%${escapeLike(filter.value)}%`),
+            });
       const [result, totals] = await Promise.all([
         db.execute({
         sql: `
@@ -360,6 +452,7 @@ export async function GET(request: Request) {
             history.qr_code,
             history.maday,
             history.quantity,
+            history.status,
             history.scanned_at,
             COALESCE(stock.location, '') AS location
           FROM layout_tong_btp_history history
@@ -370,14 +463,7 @@ export async function GET(request: Request) {
         `,
         args,
         }),
-        db.execute({
-          sql: `
-            SELECT COUNT(*) AS row_count, COALESCE(SUM(history.quantity), 0) AS total_quantity
-            FROM layout_tong_btp_history history
-            WHERE ${allWhere}
-          `,
-          args: filters.map((filter) => `%${escapeLike(filter.value)}%`),
-        }),
+        totalsQuery,
       ]);
       const historyHasMore = !loadAll && result.rows.length > HISTORY_PAGE_SIZE;
       const responseRows = loadAll ? result.rows : result.rows.slice(0, HISTORY_PAGE_SIZE);
@@ -393,6 +479,7 @@ export async function GET(request: Request) {
               qr_code: String(row.qr_code),
               maday: String(row.maday || ''),
               quantity: Number(row.quantity),
+              status: String(row.status || 'Hoàn thành'),
               scanned_at: String(row.scanned_at || ''),
               canDelete: permissions.deleteHistory && locationCanBeDeleted,
             };
@@ -438,41 +525,134 @@ export async function GET(request: Request) {
           const value = (url.searchParams.get(param) || '').trim();
           return value
             ? {
+                column,
                 clause: `LOWER(CAST(stock.${column} AS TEXT)) LIKE LOWER(?) ESCAPE '\\'`,
                 value,
               }
             : null;
         })
-        .filter((filter): filter is { clause: string; value: string } => filter !== null);
+        .filter(
+          (
+            filter
+          ): filter is {
+            column: (typeof fields)[number][1];
+            clause: string;
+            value: string;
+          } => filter !== null
+        );
       const clauses = filters.map((filter) => filter.clause);
       const filterArgs = filters.map((filter) => `%${escapeLike(filter.value)}%`);
       if (view === 'unplanned' || view === 'defective') {
         clauses.push('stock.location = ?');
         filterArgs.push(STOCK_LOCATIONS[view]);
       }
+      const allWhere = clauses.length ? clauses.join(' AND ') : '1 = 1';
+      const aggregateArgs = [...filterArgs];
+      const cursorTime = url.searchParams.get('cursor_time');
+      const cursorQr = url.searchParams.get('cursor_qr');
+      if ((cursorTime === null) !== (cursorQr === null)) {
+        return Response.json({ error: 'Cursor phân trang tồn kho không hợp lệ' }, { status: 400 });
+      }
+      if (cursorTime !== null && cursorQr !== null) {
+        clauses.push('(stock.scanned_at < ? OR (stock.scanned_at = ? AND stock.qr_code > ?))');
+        filterArgs.push(cursorTime, cursorTime, cursorQr);
+      }
       const where = clauses.length ? clauses.join(' AND ') : '1 = 1';
-      const [result, totals] = await Promise.all([
-        db.execute({
+      const loadAll = url.searchParams.get('all') === '1';
+      const totalsQuery =
+        filters.length === 0
+          ? view === 'inventory'
+            ? db.execute({
+                sql: `
+                  SELECT COALESCE(SUM(row_count), 0) AS row_count,
+                         COALESCE(SUM(total_quantity), 0) AS total_quantity
+                  FROM layout_tong_btp_totals
+                  WHERE source IN ('inventory', 'hq')
+                `,
+              })
+            : getCachedTotals(
+                view === 'hq' ? 'hq' : 'inventory',
+                view === 'hq' ? 'BTP HQ' : STOCK_LOCATIONS[view]
+              )
+          : db.execute({
+              sql: `
+                SELECT COUNT(*) AS row_count, COALESCE(SUM(stock.quantity), 0) AS total_quantity
+                FROM ${querySource} stock
+                WHERE ${allWhere}
+              `,
+              args: aggregateArgs,
+            });
+      const loadStockPage = async (table: string, alias: string, isHq = false) => {
+        const branchClauses = filters.map((filter) => {
+          const column =
+            isHq && filter.column === 'location'
+              ? "'BTP HQ'"
+              : `${alias}.${filter.column}`;
+          return `LOWER(CAST(${column} AS TEXT)) LIKE LOWER(?) ESCAPE '\\'`;
+        });
+        const branchArgs: (string | number)[] = filters.map((filter) =>
+          `%${escapeLike(filter.value)}%`
+        );
+        if (cursorTime !== null && cursorQr !== null) {
+          branchClauses.push(
+            `(${alias}.scanned_at < ? OR (${alias}.scanned_at = ? AND ${alias}.qr_code > ?))`
+          );
+          branchArgs.push(cursorTime, cursorTime, cursorQr);
+        }
+        return db.execute({
+          sql: `
+            SELECT ${alias}.qr_code, ${alias}.maday, ${alias}.quantity, ${alias}.status,
+                   ${isHq ? "'BTP HQ'" : `${alias}.location`} AS location, ${alias}.scanned_at
+            FROM ${table} ${alias}
+            WHERE ${branchClauses.length ? branchClauses.join(' AND ') : '1 = 1'}
+            ORDER BY ${alias}.scanned_at DESC, ${alias}.qr_code
+            LIMIT ${DATA_PAGE_SIZE + 1}
+          `,
+          args: branchArgs,
+        });
+      };
+      const pageQuery =
+        view === 'inventory' && !loadAll
+          ? Promise.all([
+              loadStockPage('layout_tong_btp_inventory', 'inventory'),
+              loadStockPage('layout_tong_btp_hq', 'hq', true),
+            ]).then(([inventory, hq]) => ({
+              rows: [...inventory.rows, ...hq.rows].sort((a, b) => {
+                const timeA = String(a.scanned_at);
+                const timeB = String(b.scanned_at);
+                if (timeA !== timeB) return timeA > timeB ? -1 : 1;
+                return String(a.qr_code) < String(b.qr_code)
+                  ? -1
+                  : String(a.qr_code) > String(b.qr_code)
+                    ? 1
+                    : 0;
+              }).slice(0, DATA_PAGE_SIZE + 1),
+            }))
+          : db.execute({
         sql: `
           SELECT stock.qr_code, stock.maday, stock.quantity, stock.status, stock.location, stock.scanned_at
           FROM ${querySource} stock
           WHERE ${where}
           ORDER BY stock.scanned_at DESC, stock.qr_code
+          ${loadAll ? '' : `LIMIT ${DATA_PAGE_SIZE + 1}`}
         `,
         args: filterArgs,
-        }),
-        db.execute({
-          sql: `
-            SELECT COUNT(*) AS row_count, COALESCE(SUM(stock.quantity), 0) AS total_quantity
-            FROM ${querySource} stock
-            WHERE ${where}
-          `,
-          args: filterArgs,
-        }),
+        });
+      const [result, totals] = await Promise.all([
+        pageQuery,
+        totalsQuery,
       ]);
+      const hasMore = !loadAll && result.rows.length > DATA_PAGE_SIZE;
+      const rows = loadAll ? result.rows : result.rows.slice(0, DATA_PAGE_SIZE);
+      const lastRow = rows[rows.length - 1];
       return Response.json(
         {
-          rows: result.rows,
+          rows,
+          hasMore,
+          nextCursor:
+            hasMore && lastRow
+              ? { scannedAt: String(lastRow.scanned_at), qrCode: String(lastRow.qr_code) }
+              : null,
           totals: {
             rows: Number(totals.rows[0]?.row_count) || 0,
             quantity: Number(totals.rows[0]?.total_quantity) || 0,
@@ -497,26 +677,47 @@ export async function GET(request: Request) {
             : null;
         })
         .filter((filter): filter is { clause: string; value: string } => filter !== null);
-      const where = filters.length ? filters.map((filter) => filter.clause).join(' AND ') : '1 = 1';
-      const args = filters.map((filter) => `%${escapeLike(filter.value)}%`);
+      const clauses = filters.map((filter) => filter.clause);
+      const args: (string | number)[] = filters.map((filter) => `%${escapeLike(filter.value)}%`);
+      const allWhere = clauses.length ? clauses.join(' AND ') : '1 = 1';
+      const cursorMasp = url.searchParams.get('cursor_masp');
+      if (cursorMasp !== null) {
+        clauses.push('masp COLLATE NOCASE > ?');
+        args.push(cursorMasp);
+      }
+      const where = clauses.length ? clauses.join(' AND ') : '1 = 1';
+      const loadAll = url.searchParams.get('all') === '1';
+      const totalsQuery =
+        filters.length === 0
+          ? getCachedTotals('orders', 'ALL')
+          : db.execute({
+              sql: `
+                SELECT COUNT(*) AS row_count, COALESCE(SUM(quantity), 0) AS total_quantity
+                FROM layout_tong_btp_orders
+                WHERE ${allWhere}
+              `,
+              args: filters.map((filter) => `%${escapeLike(filter.value)}%`),
+            });
       const [result, totals] = await Promise.all([
         db.execute({
         sql: `
           SELECT masp, quantity, updated_at
           FROM layout_tong_btp_orders
           WHERE ${where}
-          ORDER BY LOWER(masp)
+          ORDER BY masp COLLATE NOCASE
+          ${loadAll ? '' : `LIMIT ${DATA_PAGE_SIZE + 1}`}
         `,
         args,
         }),
-        db.execute({
-          sql: `SELECT COUNT(*) AS row_count, COALESCE(SUM(quantity), 0) AS total_quantity FROM layout_tong_btp_orders WHERE ${where}`,
-          args,
-        }),
+        totalsQuery,
       ]);
+      const hasMore = !loadAll && result.rows.length > DATA_PAGE_SIZE;
+      const rows = loadAll ? result.rows : result.rows.slice(0, DATA_PAGE_SIZE);
       return Response.json(
         {
-          rows: result.rows,
+          rows,
+          hasMore,
+          nextCursor: hasMore && rows.length ? { masp: String(rows[rows.length - 1].masp) } : null,
           totals: {
             rows: Number(totals.rows[0]?.row_count) || 0,
             quantity: Number(totals.rows[0]?.total_quantity) || 0,
@@ -572,7 +773,7 @@ export async function POST(request: Request) {
     }
 
     const target = String(body?.target || 'layout');
-    if (!['layout', 'hq', 'unplanned', 'defective'].includes(target)) {
+    if (!['layout', 'hq', 'hq_complete', 'unplanned', 'defective'].includes(target)) {
       return Response.json({ error: 'Vị trí tồn kho không hợp lệ' }, { status: 400 });
     }
     const scannedAt = localTimestamp();
@@ -586,8 +787,8 @@ export async function POST(request: Request) {
     const existingStock = existing?.rows[0];
     const existingLocation = String(existingStock?.location || '');
     const requiredActions: ProductionAction[] = [];
-    if (target === 'hq') {
-      requiredActions.push('scan_hq');
+    if (target === 'hq' || target === 'hq_complete') {
+      requiredActions.push(target === 'hq' ? 'scan_hq' : 'scan_hq_complete');
     } else if (target === 'unplanned') {
       requiredActions.push('move_unplanned_in');
       if (existingLocation === STOCK_LOCATIONS.defective) {
@@ -621,7 +822,7 @@ export async function POST(request: Request) {
       }
     }
 
-    if (target === 'hq') {
+    if (target === 'hq' || target === 'hq_complete') {
       const parsed = parseQrCode(qrCode);
       if (!parsed) {
         return Response.json({ error: 'Mã QR cần có định dạng mã dây/lô/số lượng hợp lệ' }, { status: 400 });
@@ -649,13 +850,28 @@ export async function POST(request: Request) {
         return Response.json({ error: 'Mã QR đã tồn tại trong tồn kho hoặc phiếu chờ' }, { status: 409 });
       }
 
+      const sourceResult = await db.execute({
+        sql: `
+          SELECT gc FROM sublist
+          WHERE LOWER(TRIM(maday)) = LOWER(TRIM(?))
+          ORDER BY id ASC
+          LIMIT 1
+        `,
+        args: [parsed.maday],
+      });
+      const status =
+        target === 'hq_complete'
+          ? 'Hoàn thành'
+          : String(sourceResult.rows[0]?.gc || '').trim()
+            ? 'Chờ gia công'
+            : 'Hoàn thành';
       await db.executeBatch([
         {
           sql: `
-            INSERT INTO layout_tong_btp_hq (qr_code, maday, quantity, scanned_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO layout_tong_btp_hq (qr_code, maday, quantity, status, scanned_at)
+            VALUES (?, ?, ?, ?, ?)
           `,
-          args: [qrCode, parsed.maday, parsed.quantity, scannedAt],
+          args: [qrCode, parsed.maday, parsed.quantity, status, scannedAt],
         },
         ...getLayoutBundleCacheRefreshStatements(parsed.maday),
       ]);
@@ -665,6 +881,7 @@ export async function POST(request: Request) {
           qr_code: qrCode,
           maday: parsed.maday,
           quantity: parsed.quantity,
+          status,
           location: 'BTP HQ',
           scanned_at: scannedAt,
         },
@@ -683,10 +900,30 @@ export async function POST(request: Request) {
 
     if (existingStock) {
       const maday = String(existingStock.maday || '').trim();
+      const sourceResult =
+        target === 'layout'
+          ? await db.execute({
+              sql: `
+                SELECT gc FROM sublist
+                WHERE LOWER(TRIM(maday)) = LOWER(TRIM(?))
+                ORDER BY id ASC
+                LIMIT 1
+              `,
+              args: [maday],
+            })
+          : null;
+      const status =
+        target === 'layout'
+          ? sourceResult?.rows.length
+            ? String(sourceResult.rows[0].gc || '').trim()
+              ? 'Chờ gia công'
+              : 'Hoàn thành'
+            : String(existingStock.status || 'Hoàn thành')
+          : String(existingStock.status || 'Hoàn thành');
       const statements: { sql: string; args: (string | number)[] }[] = [
         {
-          sql: 'UPDATE layout_tong_btp_inventory SET location = ?, scanned_at = ? WHERE qr_code = ?',
-          args: [location, scannedAt, qrCode],
+          sql: 'UPDATE layout_tong_btp_inventory SET location = ?, status = ?, scanned_at = ? WHERE qr_code = ?',
+          args: [location, status, scannedAt, qrCode],
         },
       ];
       if (target === 'layout') {
@@ -696,11 +933,16 @@ export async function POST(request: Request) {
         });
         statements.push({
           sql: `
-            INSERT INTO layout_tong_btp_history (qr_code, maday, quantity, scanned_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(qr_code) DO NOTHING
+            INSERT INTO layout_tong_btp_history
+              (qr_code, maday, quantity, status, scanned_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(qr_code) DO UPDATE SET
+              maday = excluded.maday,
+              quantity = excluded.quantity,
+              status = excluded.status,
+              scanned_at = excluded.scanned_at
           `,
-          args: [qrCode, maday, Number(existingStock.quantity), scannedAt],
+          args: [qrCode, maday, Number(existingStock.quantity), status, scannedAt],
         });
       }
       await db.executeBatch([...statements, ...getLayoutBundleCacheRefreshStatements(maday)]);
@@ -711,7 +953,7 @@ export async function POST(request: Request) {
           maday,
           quantity: Number(existingStock.quantity),
           location,
-          status: String(existingStock.status || 'Hoàn thành'),
+          status,
           moved: true,
           scanned_at: scannedAt,
         },
@@ -750,7 +992,17 @@ export async function POST(request: Request) {
       return Response.json({ error: 'Dữ liệu QR trong phiếu chưa sản xuất không hợp lệ' }, { status: 409 });
     }
 
-    const status = String(pending.gc || '').trim() ? 'Chờ gia công' : 'Hoàn thành';
+    const sourceResult = await db.execute({
+      sql: `
+        SELECT gc FROM sublist
+        WHERE LOWER(TRIM(maday)) = LOWER(TRIM(?))
+        ORDER BY id ASC
+        LIMIT 1
+      `,
+      args: [maday],
+    });
+    const gc = sourceResult.rows.length ? sourceResult.rows[0].gc : pending.gc;
+    const status = String(gc || '').trim() ? 'Chờ gia công' : 'Hoàn thành';
     await db.executeBatch([
       {
         sql: `
@@ -762,11 +1014,16 @@ export async function POST(request: Request) {
       },
       {
         sql: `
-          INSERT INTO layout_tong_btp_history (qr_code, maday, quantity, scanned_at)
-          VALUES (?, ?, ?, ?)
-          ON CONFLICT(qr_code) DO NOTHING
+          INSERT INTO layout_tong_btp_history
+            (qr_code, maday, quantity, status, scanned_at)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(qr_code) DO UPDATE SET
+            maday = excluded.maday,
+            quantity = excluded.quantity,
+            status = excluded.status,
+            scanned_at = excluded.scanned_at
         `,
-        args: [qrCode, maday, quantity, scannedAt],
+        args: [qrCode, maday, quantity, status, scannedAt],
       },
       {
         sql: 'DELETE FROM phieu_lenh_chua_san_xuat WHERE qr_code = ?',
@@ -852,9 +1109,9 @@ export async function DELETE(request: Request) {
           ? ['delete_orders']
           : ['delete_layout_history'];
     let deleteQrCode = '';
-    if (target !== 'hq' && target !== 'orders') {
+    if (target !== 'orders') {
       deleteQrCode = (url.searchParams.get('qr_code') || '').trim();
-      if (deleteQrCode) {
+      if (target !== 'hq' && deleteQrCode) {
         const stock = await db.execute({
           sql: 'SELECT location FROM layout_tong_btp_inventory WHERE qr_code = ? LIMIT 1',
           args: [deleteQrCode],

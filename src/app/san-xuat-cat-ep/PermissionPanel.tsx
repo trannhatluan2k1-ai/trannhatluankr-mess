@@ -17,7 +17,11 @@ type PermissionAction =
   | 'scan_layout'
   | 'delete_layout_history'
   | 'scan_hq'
+  | 'scan_hq_complete'
   | 'delete_hq'
+  | 'scan_grommet_in'
+  | 'scan_grommet_out'
+  | 'delete_grommet_history'
   | 'move_unplanned_in'
   | 'move_unplanned_out'
   | 'move_defective_in'
@@ -26,7 +30,7 @@ type PermissionAction =
   | 'delete_defective'
   | 'edit_orders'
   | 'delete_orders';
-type PermissionResource = 'lenh-san-xuat' | 'layout-tong-btp';
+type PermissionResource = 'lenh-san-xuat' | 'layout-tong-btp' | 'layout-grommet';
 type PermissionUser = {
   username: string;
   isAdmin: boolean;
@@ -36,6 +40,7 @@ type PermissionUser = {
 const RESOURCE_OPTIONS: { key: PermissionResource; label: string }[] = [
   { key: 'lenh-san-xuat', label: 'Lệnh sản xuất' },
   { key: 'layout-tong-btp', label: 'Layout tổng BTP' },
+  { key: 'layout-grommet', label: 'Layout Grommet' },
 ];
 
 const ACTION_OPTIONS: Record<
@@ -67,6 +72,11 @@ const ACTION_OPTIONS: Record<
       key: 'scan_hq',
       label: 'Thêm mã vào BTP HQ',
       description: 'Cho phép quét mã mới vào tồn kho BTP HQ',
+    },
+    {
+      key: 'scan_hq_complete',
+      label: 'Quét BTP HQ hoàn thành',
+      description: 'Thêm mã mới vào BTP HQ với trạng thái Hoàn thành',
     },
     {
       key: 'delete_hq',
@@ -112,6 +122,23 @@ const ACTION_OPTIONS: Record<
       key: 'delete_orders',
       label: 'Xóa toàn bộ đơn kế hoạch',
       description: 'Xóa danh sách đơn đã lưu; không ảnh hưởng tồn kho',
+    },
+  ],
+  'layout-grommet': [
+    {
+      key: 'scan_grommet_in',
+      label: 'Quét nhập gia công Grommet',
+      description: 'Ghi lịch sử quét vào và đổi trạng thái tồn kho sang Gia công Grommet',
+    },
+    {
+      key: 'scan_grommet_out',
+      label: 'Quét xuất gia công Grommet',
+      description: 'Ghi lịch sử quét ra và đổi trạng thái tồn kho sang Hoàn thành gia công Grommet',
+    },
+    {
+      key: 'delete_grommet_history',
+      label: 'Xóa lịch sử Grommet',
+      description: 'Xóa nhật ký quét vào và quét ra của mã được chọn; không xóa tồn kho',
     },
   ],
 };
@@ -191,11 +218,10 @@ export default function PermissionPanel() {
     <View style={styles.container}>
       <View style={styles.intro}>
         <Text style={styles.title}>
-          Phân quyền {resource === 'lenh-san-xuat' ? 'lệnh sản xuất' : 'Layout tổng BTP'}
+          Phân quyền {RESOURCE_OPTIONS.find((option) => option.key === resource)?.label}
         </Text>
         <Text style={styles.description}>
-          Người dùng chỉ thực hiện được thao tác được chọn; Admin có toàn quyền. Quyền cũ ở Layout
-          được chuyển về quyền cơ bản; BTP HQ, vị trí đặc biệt và xóa đơn cần cấp riêng.
+          Mỗi thao tác quét, chuyển vị trí hoặc xóa nhật ký được cấp riêng. Admin có toàn quyền.
         </Text>
       </View>
 

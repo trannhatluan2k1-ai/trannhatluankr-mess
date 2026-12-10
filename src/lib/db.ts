@@ -65,7 +65,11 @@ export const db = {
       const trimmed = sql.trim().toUpperCase();
       const stmt = local.prepare(sql);
 
-      if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA')) {
+      if (
+        trimmed.startsWith('SELECT') ||
+        trimmed.startsWith('PRAGMA') ||
+        /\bRETURNING\b/i.test(sql)
+      ) {
         const rows = stmt.all(...args) as DbRow[];
         return { rows };
       }
@@ -577,20 +581,63 @@ export async function initDatabase() {
   `);
 
   await db.execute(`
+    CREATE TABLE IF NOT EXISTS layout_grommet_scan_in (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      qr_code TEXT NOT NULL,
+      maday TEXT NOT NULL DEFAULT '',
+      quantity INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'Gia công Grommet',
+      scanned_at TEXT NOT NULL
+    )
+  `);
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS layout_grommet_scan_out (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      qr_code TEXT NOT NULL,
+      maday TEXT NOT NULL DEFAULT '',
+      quantity INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'Hoàn thành gia công Grommet',
+      scanned_at TEXT NOT NULL
+    )
+  `);
+
+  await db.execute(`
     CREATE TABLE IF NOT EXISTS layout_tong_btp_history (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       qr_code TEXT NOT NULL UNIQUE,
       maday TEXT NOT NULL DEFAULT '',
       quantity INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'Hoàn thành',
       scanned_at TEXT NOT NULL
     )
   `);
+  const layoutHistoryColumns = await db.execute('PRAGMA table_info(layout_tong_btp_history)');
+  if (!layoutHistoryColumns.rows.some((column) => String(column.name) === 'status')) {
+    await db.execute(
+      "ALTER TABLE layout_tong_btp_history ADD COLUMN status TEXT NOT NULL DEFAULT 'Hoàn thành'"
+    );
+  }
 
   await db.execute(`
     CREATE TABLE IF NOT EXISTS layout_tong_btp_orders (
       masp TEXT PRIMARY KEY COLLATE NOCASE,
       quantity INTEGER NOT NULL CHECK (quantity > 0),
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS layout_tong_btp_totals (
+      source TEXT NOT NULL,
+      location TEXT NOT NULL,
+      row_count INTEGER NOT NULL DEFAULT 0,
+      total_quantity INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (source, location)
+    )
+  `);
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS layout_tong_btp_totals_meta (
+      cache_name TEXT PRIMARY KEY,
+      version INTEGER NOT NULL
     )
   `);
 
@@ -719,12 +766,58 @@ export async function initDatabase() {
     ON layout_tong_btp_inventory (location, maday)
   `);
   await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_inventory_scan_page
+    ON layout_tong_btp_inventory (scanned_at DESC, qr_code)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_inventory_location_scan_page
+    ON layout_tong_btp_inventory (location, scanned_at DESC, qr_code)
+  `);
+  await db.execute(`
     CREATE INDEX IF NOT EXISTS idx_layout_tong_btp_hq_maday
     ON layout_tong_btp_hq (maday)
   `);
   await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_hq_scan_page
+    ON layout_tong_btp_hq (scanned_at DESC, qr_code)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_hq_normalized_maday
+    ON layout_tong_btp_hq (LOWER(TRIM(maday)))
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_grommet_scan_in_page
+    ON layout_grommet_scan_in (scanned_at DESC, id DESC)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_grommet_scan_in_qr
+    ON layout_grommet_scan_in (qr_code)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_grommet_scan_out_page
+    ON layout_grommet_scan_out (scanned_at DESC, id DESC)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_grommet_scan_out_qr
+    ON layout_grommet_scan_out (qr_code)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_pending_normalized_maday
+    ON phieu_lenh_chua_san_xuat (
+      LOWER(TRIM(substr(qr_code, 1, instr(qr_code, '/') - 1)))
+    )
+  `);
+  await db.execute(`
     CREATE INDEX IF NOT EXISTS idx_sublist_masp_maday
     ON sublist (masp, maday)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_sublist_normalized_masp_maday
+    ON sublist (LOWER(TRIM(masp)), LOWER(TRIM(maday)))
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_orders_normalized_masp
+    ON layout_tong_btp_orders (LOWER(TRIM(masp)))
   `);
   await db.execute(`
     CREATE INDEX IF NOT EXISTS idx_layout_bundle_components_maday
@@ -735,7 +828,217 @@ export async function initDatabase() {
     ON layout_tong_btp_bundle_summary (scope, has_stock, masp_key)
   `);
 
+  const totalsMigration = await db.execute(
+    "SELECT version FROM layout_tong_btp_totals_meta WHERE cache_name = 'totals-v1'"
+  );
+  const initializeLayoutTotals = totalsMigration.rows.length === 0;
+  const layoutTotalsSeedStatements: DbStatement[] = initializeLayoutTotals
+    ? [
+        {
+          sql: `
+            INSERT OR IGNORE INTO layout_tong_btp_totals (source, location, row_count, total_quantity)
+            SELECT 'inventory', location, COUNT(*), COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_inventory GROUP BY location
+          `,
+        },
+        {
+          sql: `
+            INSERT OR IGNORE INTO layout_tong_btp_totals (source, location, row_count, total_quantity)
+            SELECT 'hq', 'BTP HQ', COUNT(*), COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_hq HAVING COUNT(*) > 0
+          `,
+        },
+        {
+          sql: `
+            INSERT OR IGNORE INTO layout_tong_btp_totals (source, location, row_count, total_quantity)
+            SELECT 'history', 'ALL', COUNT(*), COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_history HAVING COUNT(*) > 0
+          `,
+        },
+        {
+          sql: `
+            INSERT OR IGNORE INTO layout_tong_btp_totals (source, location, row_count, total_quantity)
+            SELECT 'orders', 'ALL', COUNT(*), COALESCE(SUM(quantity), 0)
+            FROM layout_tong_btp_orders HAVING COUNT(*) > 0
+          `,
+        },
+        {
+          sql: `
+            INSERT OR IGNORE INTO layout_tong_btp_totals_meta (cache_name, version)
+            VALUES ('totals-v1', 1)
+          `,
+        },
+      ]
+    : [];
   await db.executeBatch([
+    ...(['inventory', 'hq', 'history', 'orders'] as const).flatMap((source) => {
+      if (source === 'inventory') {
+        return [
+          {
+            sql: `
+              CREATE TRIGGER IF NOT EXISTS layout_totals_inventory_insert
+              AFTER INSERT ON layout_tong_btp_inventory
+              BEGIN
+                INSERT INTO layout_tong_btp_totals (source, location, row_count, total_quantity)
+                VALUES ('inventory', NEW.location, 1, NEW.quantity)
+                ON CONFLICT(source, location) DO UPDATE SET
+                  row_count = row_count + 1,
+                  total_quantity = total_quantity + NEW.quantity;
+              END
+            `,
+          },
+          {
+            sql: `
+              CREATE TRIGGER IF NOT EXISTS layout_totals_inventory_delete
+              AFTER DELETE ON layout_tong_btp_inventory
+              BEGIN
+                UPDATE layout_tong_btp_totals
+                SET row_count = row_count - 1, total_quantity = total_quantity - OLD.quantity
+                WHERE source = 'inventory' AND location = OLD.location;
+              END
+            `,
+          },
+          {
+            sql: `
+              CREATE TRIGGER IF NOT EXISTS layout_totals_inventory_update
+              AFTER UPDATE OF quantity, location ON layout_tong_btp_inventory
+              WHEN OLD.quantity <> NEW.quantity OR OLD.location <> NEW.location
+              BEGIN
+                INSERT INTO layout_tong_btp_totals (source, location, row_count, total_quantity)
+                VALUES ('inventory', OLD.location, -1, -OLD.quantity)
+                ON CONFLICT(source, location) DO UPDATE SET
+                  row_count = row_count - 1,
+                  total_quantity = total_quantity - OLD.quantity;
+                INSERT INTO layout_tong_btp_totals (source, location, row_count, total_quantity)
+                VALUES ('inventory', NEW.location, 1, NEW.quantity)
+                ON CONFLICT(source, location) DO UPDATE SET
+                  row_count = row_count + 1,
+                  total_quantity = total_quantity + NEW.quantity;
+              END
+            `,
+          },
+        ];
+      }
+      if (source === 'hq') {
+        return [
+          {
+            sql: `
+              CREATE TRIGGER IF NOT EXISTS layout_totals_hq_insert
+              AFTER INSERT ON layout_tong_btp_hq
+              BEGIN
+                INSERT INTO layout_tong_btp_totals (source, location, row_count, total_quantity)
+                VALUES ('hq', 'BTP HQ', 1, NEW.quantity)
+                ON CONFLICT(source, location) DO UPDATE SET
+                  row_count = row_count + 1,
+                  total_quantity = total_quantity + NEW.quantity;
+              END
+            `,
+          },
+          {
+            sql: `
+              CREATE TRIGGER IF NOT EXISTS layout_totals_hq_delete
+              AFTER DELETE ON layout_tong_btp_hq
+              BEGIN
+                UPDATE layout_tong_btp_totals
+                SET row_count = row_count - 1, total_quantity = total_quantity - OLD.quantity
+                WHERE source = 'hq' AND location = 'BTP HQ';
+              END
+            `,
+          },
+          {
+            sql: `
+              CREATE TRIGGER IF NOT EXISTS layout_totals_hq_update
+              AFTER UPDATE OF quantity ON layout_tong_btp_hq
+              WHEN OLD.quantity <> NEW.quantity
+              BEGIN
+                UPDATE layout_tong_btp_totals
+                SET total_quantity = total_quantity + NEW.quantity - OLD.quantity
+                WHERE source = 'hq' AND location = 'BTP HQ';
+              END
+            `,
+          },
+        ];
+      }
+      if (source === 'history') {
+        return [
+          {
+            sql: `
+              CREATE TRIGGER IF NOT EXISTS layout_totals_history_insert
+              AFTER INSERT ON layout_tong_btp_history
+              BEGIN
+                INSERT INTO layout_tong_btp_totals (source, location, row_count, total_quantity)
+                VALUES ('history', 'ALL', 1, NEW.quantity)
+                ON CONFLICT(source, location) DO UPDATE SET
+                  row_count = row_count + 1,
+                  total_quantity = total_quantity + NEW.quantity;
+              END
+            `,
+          },
+          {
+            sql: `
+              CREATE TRIGGER IF NOT EXISTS layout_totals_history_delete
+              AFTER DELETE ON layout_tong_btp_history
+              BEGIN
+                UPDATE layout_tong_btp_totals
+                SET row_count = row_count - 1, total_quantity = total_quantity - OLD.quantity
+                WHERE source = 'history' AND location = 'ALL';
+              END
+            `,
+          },
+          {
+            sql: `
+              CREATE TRIGGER IF NOT EXISTS layout_totals_history_update
+              AFTER UPDATE OF quantity ON layout_tong_btp_history
+              WHEN OLD.quantity <> NEW.quantity
+              BEGIN
+                UPDATE layout_tong_btp_totals
+                SET total_quantity = total_quantity + NEW.quantity - OLD.quantity
+                WHERE source = 'history' AND location = 'ALL';
+              END
+            `,
+          },
+        ];
+      }
+      return [
+        {
+          sql: `
+            CREATE TRIGGER IF NOT EXISTS layout_totals_orders_insert
+            AFTER INSERT ON layout_tong_btp_orders
+            BEGIN
+              INSERT INTO layout_tong_btp_totals (source, location, row_count, total_quantity)
+              VALUES ('orders', 'ALL', 1, NEW.quantity)
+              ON CONFLICT(source, location) DO UPDATE SET
+                row_count = row_count + 1,
+                total_quantity = total_quantity + NEW.quantity;
+            END
+          `,
+        },
+        {
+          sql: `
+            CREATE TRIGGER IF NOT EXISTS layout_totals_orders_delete
+            AFTER DELETE ON layout_tong_btp_orders
+            BEGIN
+              UPDATE layout_tong_btp_totals
+              SET row_count = row_count - 1, total_quantity = total_quantity - OLD.quantity
+              WHERE source = 'orders' AND location = 'ALL';
+            END
+          `,
+        },
+        {
+          sql: `
+            CREATE TRIGGER IF NOT EXISTS layout_totals_orders_update
+            AFTER UPDATE OF quantity ON layout_tong_btp_orders
+            WHEN OLD.quantity <> NEW.quantity
+            BEGIN
+              UPDATE layout_tong_btp_totals
+              SET total_quantity = total_quantity + NEW.quantity - OLD.quantity
+              WHERE source = 'orders' AND location = 'ALL';
+            END
+          `,
+        },
+      ];
+    }),
+    ...layoutTotalsSeedStatements,
     {
       sql: `
         CREATE TRIGGER IF NOT EXISTS layout_stock_guard_inventory_hq
@@ -787,6 +1090,28 @@ export async function initDatabase() {
         )
         BEGIN
           SELECT RAISE(ABORT, 'UNIQUE constraint failed: stock_qr_registry.qr_code');
+        END
+      `,
+    },
+    {
+      sql: `
+        CREATE TRIGGER IF NOT EXISTS layout_grommet_scan_in_updates_inventory
+        AFTER INSERT ON layout_grommet_scan_in
+        BEGIN
+          UPDATE layout_tong_btp_inventory
+          SET status = NEW.status
+          WHERE qr_code = NEW.qr_code;
+        END
+      `,
+    },
+    {
+      sql: `
+        CREATE TRIGGER IF NOT EXISTS layout_grommet_scan_out_updates_inventory
+        AFTER INSERT ON layout_grommet_scan_out
+        BEGIN
+          UPDATE layout_tong_btp_inventory
+          SET status = NEW.status
+          WHERE qr_code = NEW.qr_code;
         END
       `,
     },

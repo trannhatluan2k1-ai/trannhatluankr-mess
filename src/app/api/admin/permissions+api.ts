@@ -1,7 +1,7 @@
 import { db } from '@/lib/db';
 import { authorizeAdminRequest } from '@/lib/server-auth';
 
-const RESOURCES = ['lenh-san-xuat', 'layout-tong-btp'] as const;
+const RESOURCES = ['lenh-san-xuat', 'layout-tong-btp', 'layout-grommet'] as const;
 type PermissionResource = (typeof RESOURCES)[number];
 const ACTIONS_BY_RESOURCE = {
   'lenh-san-xuat': ['add', 'edit', 'delete', 'delete_old'],
@@ -9,6 +9,7 @@ const ACTIONS_BY_RESOURCE = {
     'scan_layout',
     'delete_layout_history',
     'scan_hq',
+    'scan_hq_complete',
     'delete_hq',
     'move_unplanned_in',
     'move_unplanned_out',
@@ -18,6 +19,11 @@ const ACTIONS_BY_RESOURCE = {
     'delete_defective',
     'edit_orders',
     'delete_orders',
+  ],
+  'layout-grommet': [
+    'scan_grommet_in',
+    'scan_grommet_out',
+    'delete_grommet_history',
   ],
 } as const;
 type PermissionAction = (typeof ACTIONS_BY_RESOURCE)[PermissionResource][number];
