@@ -324,8 +324,8 @@ async function getBundleRows(
         sql: `
           SELECT
             LOWER(TRIM(maday)) AS maday_key,
-            SUM(CASE WHEN status IN ('Chờ gia công', 'Gia công Grommet') THEN 0 ELSE quantity END) AS completed_quantity,
-            SUM(CASE WHEN status IN ('Chờ gia công', 'Gia công Grommet') THEN quantity ELSE 0 END) AS incomplete_quantity
+            SUM(CASE WHEN status = 'Chờ gia công' THEN 0 ELSE quantity END) AS completed_quantity,
+            SUM(CASE WHEN status = 'Chờ gia công' THEN quantity ELSE 0 END) AS incomplete_quantity
           FROM (
             SELECT maday, quantity, status
             FROM layout_tong_btp_inventory
@@ -900,6 +900,8 @@ export async function POST(request: Request) {
 
     if (existingStock) {
       const maday = String(existingStock.maday || '').trim();
+      const isAtXoanDay =
+        String(existingStock.location || '') === 'Layout Xoắn dây';
       const sourceResult =
         target === 'layout'
           ? await db.execute({
@@ -913,7 +915,9 @@ export async function POST(request: Request) {
             })
           : null;
       const status =
-        target === 'layout'
+        isAtXoanDay
+          ? 'Chờ xoắn dây'
+          : target === 'layout'
           ? sourceResult?.rows.length
             ? String(sourceResult.rows[0].gc || '').trim()
               ? 'Chờ gia công'
@@ -943,6 +947,24 @@ export async function POST(request: Request) {
               scanned_at = excluded.scanned_at
           `,
           args: [qrCode, maday, Number(existingStock.quantity), status, scannedAt],
+        });
+      }
+      if (isAtXoanDay && (target === 'layout' || target === 'defective' || target === 'unplanned')) {
+        statements.push({
+          sql: 'DELETE FROM layout_xoan_day_stock WHERE qr_code = ?',
+          args: [qrCode],
+        });
+        statements.push({
+          sql: `
+            DELETE FROM layout_xoan_day_history
+            WHERE qr_code = ? AND action = 'in'
+              AND NOT EXISTS (
+                SELECT 1 FROM layout_xoan_day_history out_history
+                WHERE out_history.qr_code = layout_xoan_day_history.qr_code
+                  AND out_history.action = 'out'
+              )
+          `,
+          args: [qrCode],
         });
       }
       await db.executeBatch([...statements, ...getLayoutBundleCacheRefreshStatements(maday)]);
@@ -1247,6 +1269,14 @@ export async function DELETE(request: Request) {
     }
     statements.push({
       sql: 'DELETE FROM layout_tong_btp_inventory WHERE qr_code = ?',
+      args: [qrCode],
+    });
+    statements.push({
+      sql: 'DELETE FROM layout_xoan_day_stock WHERE qr_code = ?',
+      args: [qrCode],
+    });
+    statements.push({
+      sql: 'DELETE FROM layout_xoan_day_history WHERE qr_code = ?',
       args: [qrCode],
     });
     if (pendingRestore) statements.push(pendingRestore);

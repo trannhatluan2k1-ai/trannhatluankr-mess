@@ -16,9 +16,6 @@ export type ProductionAction =
   | 'scan_hq'
   | 'scan_hq_complete'
   | 'delete_hq'
-  | 'scan_grommet_in'
-  | 'scan_grommet_out'
-  | 'delete_grommet_history'
   | 'move_unplanned_in'
   | 'move_unplanned_out'
   | 'move_defective_in'
@@ -26,11 +23,15 @@ export type ProductionAction =
   | 'delete_unplanned'
   | 'delete_defective'
   | 'edit_orders'
-  | 'delete_orders';
+  | 'delete_orders'
+  | 'xoan_scan_in'
+  | 'xoan_scan_out'
+  | 'xoan_delete_history'
+  | 'xoan_edit_groups';
 const RESOURCE_DEPARTMENTS: Record<string, string> = {
   'lenh-san-xuat': 'san-xuat-cat-ep',
   'layout-tong-btp': 'san-xuat-cat-ep',
-  'layout-grommet': 'san-xuat-cat-ep',
+  'layout-xoan-day': 'san-xuat-cat-ep',
 };
 
 type Actor = {

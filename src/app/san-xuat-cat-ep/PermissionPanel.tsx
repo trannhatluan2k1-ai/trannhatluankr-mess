@@ -19,9 +19,6 @@ type PermissionAction =
   | 'scan_hq'
   | 'scan_hq_complete'
   | 'delete_hq'
-  | 'scan_grommet_in'
-  | 'scan_grommet_out'
-  | 'delete_grommet_history'
   | 'move_unplanned_in'
   | 'move_unplanned_out'
   | 'move_defective_in'
@@ -29,8 +26,12 @@ type PermissionAction =
   | 'delete_unplanned'
   | 'delete_defective'
   | 'edit_orders'
-  | 'delete_orders';
-type PermissionResource = 'lenh-san-xuat' | 'layout-tong-btp' | 'layout-grommet';
+  | 'delete_orders'
+  | 'xoan_scan_in'
+  | 'xoan_scan_out'
+  | 'xoan_delete_history'
+  | 'xoan_edit_groups';
+type PermissionResource = 'lenh-san-xuat' | 'layout-tong-btp' | 'layout-xoan-day';
 type PermissionUser = {
   username: string;
   isAdmin: boolean;
@@ -40,7 +41,7 @@ type PermissionUser = {
 const RESOURCE_OPTIONS: { key: PermissionResource; label: string }[] = [
   { key: 'lenh-san-xuat', label: 'Lệnh sản xuất' },
   { key: 'layout-tong-btp', label: 'Layout tổng BTP' },
-  { key: 'layout-grommet', label: 'Layout Grommet' },
+  { key: 'layout-xoan-day', label: 'Layout Xoắn dây' },
 ];
 
 const ACTION_OPTIONS: Record<
@@ -124,21 +125,26 @@ const ACTION_OPTIONS: Record<
       description: 'Xóa danh sách đơn đã lưu; không ảnh hưởng tồn kho',
     },
   ],
-  'layout-grommet': [
+  'layout-xoan-day': [
     {
-      key: 'scan_grommet_in',
-      label: 'Quét nhập gia công Grommet',
-      description: 'Ghi lịch sử quét vào và đổi trạng thái tồn kho sang Gia công Grommet',
+      key: 'xoan_scan_in',
+      label: 'Quét nhập xoắn dây',
+      description: 'Chuyển mã tồn Layout BTP vào tồn Layout Xoắn dây',
     },
     {
-      key: 'scan_grommet_out',
-      label: 'Quét xuất gia công Grommet',
-      description: 'Ghi lịch sử quét ra và đổi trạng thái tồn kho sang Hoàn thành gia công Grommet',
+      key: 'xoan_scan_out',
+      label: 'Quét xuất xoắn dây',
+      description: 'Hoàn thành gia công xoắn dây và trừ mã khỏi tồn xoắn dây',
     },
     {
-      key: 'delete_grommet_history',
-      label: 'Xóa lịch sử Grommet',
-      description: 'Xóa nhật ký quét vào và quét ra của mã được chọn; không xóa tồn kho',
+      key: 'xoan_delete_history',
+      label: 'Xóa lịch sử xoắn dây',
+      description: 'Xóa nhật ký nhập/xuất và xử lý đồng bộ tồn theo quy tắc xuất nhập',
+    },
+    {
+      key: 'xoan_edit_groups',
+      label: 'Tạo/sửa nhóm xoắn dây',
+      description: 'Quản lý mã sản phẩm, mã dây và thành viên trong từng nhóm',
     },
   ],
 };

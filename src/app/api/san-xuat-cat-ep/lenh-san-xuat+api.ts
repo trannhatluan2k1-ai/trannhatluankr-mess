@@ -474,6 +474,14 @@ export async function DELETE(request: Request) {
         sql: 'DELETE FROM layout_tong_btp_history WHERE qr_code = ?',
         args: [qrCode],
       },
+      {
+        sql: 'DELETE FROM layout_xoan_day_stock WHERE qr_code = ?',
+        args: [qrCode],
+      },
+      {
+        sql: 'DELETE FROM layout_xoan_day_history WHERE qr_code = ?',
+        args: [qrCode],
+      },
       ...getLayoutBundleCacheRefreshStatements(maday),
     ]);
 

@@ -405,6 +405,12 @@ export async function initDatabase() {
       PRIMARY KEY (username, resource, action)
     )
   `);
+  await db.executeBatch([
+    { sql: "DELETE FROM user_permissions WHERE resource = 'layout-grommet'" },
+    { sql: 'DROP TABLE IF EXISTS layout_grommet_stock' },
+    { sql: 'DROP TABLE IF EXISTS layout_grommet_scan_in' },
+    { sql: 'DROP TABLE IF EXISTS layout_grommet_scan_out' },
+  ]);
   if (!layoutPermissionsMigrated) {
     await db.executeBatch([
       {
@@ -580,26 +586,6 @@ export async function initDatabase() {
     )
   `);
 
-  await db.execute(`
-    CREATE TABLE IF NOT EXISTS layout_grommet_scan_in (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      qr_code TEXT NOT NULL,
-      maday TEXT NOT NULL DEFAULT '',
-      quantity INTEGER NOT NULL DEFAULT 0,
-      status TEXT NOT NULL DEFAULT 'Gia công Grommet',
-      scanned_at TEXT NOT NULL
-    )
-  `);
-  await db.execute(`
-    CREATE TABLE IF NOT EXISTS layout_grommet_scan_out (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      qr_code TEXT NOT NULL,
-      maday TEXT NOT NULL DEFAULT '',
-      quantity INTEGER NOT NULL DEFAULT 0,
-      status TEXT NOT NULL DEFAULT 'Hoàn thành gia công Grommet',
-      scanned_at TEXT NOT NULL
-    )
-  `);
 
   await db.execute(`
     CREATE TABLE IF NOT EXISTS layout_tong_btp_history (
@@ -624,6 +610,56 @@ export async function initDatabase() {
       quantity INTEGER NOT NULL CHECK (quantity > 0),
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
+  `);
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS layout_xoan_day_stock (
+      qr_code TEXT PRIMARY KEY,
+      maday TEXT NOT NULL DEFAULT '',
+      masp TEXT NOT NULL DEFAULT '',
+      quantity INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'Chờ xoắn dây',
+      location TEXT NOT NULL DEFAULT 'Layout Xoắn dây',
+      scanned_at TEXT NOT NULL
+    )
+  `);
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS layout_xoan_day_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      qr_code TEXT NOT NULL,
+      maday TEXT NOT NULL DEFAULT '',
+      masp TEXT NOT NULL DEFAULT '',
+      quantity INTEGER NOT NULL DEFAULT 0,
+      action TEXT NOT NULL CHECK (action IN ('in', 'out')),
+      status TEXT NOT NULL,
+      location TEXT NOT NULL,
+      scanned_at TEXT NOT NULL,
+      UNIQUE(qr_code, action)
+    )
+  `);
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS layout_xoan_day_groups (
+      id TEXT PRIMARY KEY,
+      masp TEXT NOT NULL DEFAULT '',
+      name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'Đang tạo',
+      updated_at TEXT NOT NULL
+    )
+  `);
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS layout_xoan_day_group_items (
+      group_id TEXT NOT NULL,
+      maday TEXT NOT NULL,
+      masp TEXT NOT NULL DEFAULT '',
+      required_quantity INTEGER NOT NULL DEFAULT 0,
+      qr_code TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'Chưa quét',
+      PRIMARY KEY (group_id, maday),
+      FOREIGN KEY (group_id) REFERENCES layout_xoan_day_groups(id) ON DELETE CASCADE
+    )
+  `);
+  await db.execute(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_layout_xoan_group_items_unique_maday
+    ON layout_xoan_day_group_items (LOWER(TRIM(maday)))
   `);
   await db.execute(`
     CREATE TABLE IF NOT EXISTS layout_tong_btp_totals (
@@ -786,22 +822,6 @@ export async function initDatabase() {
     ON layout_tong_btp_hq (LOWER(TRIM(maday)))
   `);
   await db.execute(`
-    CREATE INDEX IF NOT EXISTS idx_layout_grommet_scan_in_page
-    ON layout_grommet_scan_in (scanned_at DESC, id DESC)
-  `);
-  await db.execute(`
-    CREATE INDEX IF NOT EXISTS idx_layout_grommet_scan_in_qr
-    ON layout_grommet_scan_in (qr_code)
-  `);
-  await db.execute(`
-    CREATE INDEX IF NOT EXISTS idx_layout_grommet_scan_out_page
-    ON layout_grommet_scan_out (scanned_at DESC, id DESC)
-  `);
-  await db.execute(`
-    CREATE INDEX IF NOT EXISTS idx_layout_grommet_scan_out_qr
-    ON layout_grommet_scan_out (qr_code)
-  `);
-  await db.execute(`
     CREATE INDEX IF NOT EXISTS idx_layout_pending_normalized_maday
     ON phieu_lenh_chua_san_xuat (
       LOWER(TRIM(substr(qr_code, 1, instr(qr_code, '/') - 1)))
@@ -810,6 +830,26 @@ export async function initDatabase() {
   await db.execute(`
     CREATE INDEX IF NOT EXISTS idx_sublist_masp_maday
     ON sublist (masp, maday)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_xoan_stock_page
+    ON layout_xoan_day_stock (scanned_at DESC, qr_code)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_xoan_history_page
+    ON layout_xoan_day_history (scanned_at DESC, id DESC)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_xoan_history_qr_action
+    ON layout_xoan_day_history (qr_code, action)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_xoan_groups_masp
+    ON layout_xoan_day_groups (masp)
+  `);
+  await db.execute(`
+    CREATE INDEX IF NOT EXISTS idx_layout_xoan_group_items_maday
+    ON layout_xoan_day_group_items (maday)
   `);
   await db.execute(`
     CREATE INDEX IF NOT EXISTS idx_sublist_normalized_masp_maday
@@ -1090,28 +1130,6 @@ export async function initDatabase() {
         )
         BEGIN
           SELECT RAISE(ABORT, 'UNIQUE constraint failed: stock_qr_registry.qr_code');
-        END
-      `,
-    },
-    {
-      sql: `
-        CREATE TRIGGER IF NOT EXISTS layout_grommet_scan_in_updates_inventory
-        AFTER INSERT ON layout_grommet_scan_in
-        BEGIN
-          UPDATE layout_tong_btp_inventory
-          SET status = NEW.status
-          WHERE qr_code = NEW.qr_code;
-        END
-      `,
-    },
-    {
-      sql: `
-        CREATE TRIGGER IF NOT EXISTS layout_grommet_scan_out_updates_inventory
-        AFTER INSERT ON layout_grommet_scan_out
-        BEGIN
-          UPDATE layout_tong_btp_inventory
-          SET status = NEW.status
-          WHERE qr_code = NEW.qr_code;
         END
       `,
     },

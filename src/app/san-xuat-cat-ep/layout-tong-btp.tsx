@@ -1714,7 +1714,11 @@ export default function LayoutTongBtpScreen() {
                 <View style={styles.mobileDataCard}>
                   <Text style={styles.tableCellStrong}>{item.qr_code}</Text>
                   <Text style={styles.tableCell}>{item.maday} · SL {formatQuantity(item.quantity)}</Text>
-                  <Text style={item.status === 'Chờ gia công' ? styles.statusWaiting : styles.statusDone}>
+                  <Text style={
+                    item.status === 'Hoàn thành' || item.status === 'Hoàn thành gia công Grommet'
+                      ? styles.statusDone
+                      : styles.statusWaiting
+                  }>
                     {item.status}
                   </Text>
                   <Text style={styles.subtleText}>Vị trí: BTP HQ</Text>
@@ -1764,7 +1768,9 @@ export default function LayoutTongBtpScreen() {
                     style={[
                       styles.tableCell,
                       styles.statusColumn,
-                      item.status === 'Chờ gia công' ? styles.statusWaiting : styles.statusDone,
+                      item.status === 'Hoàn thành' || item.status === 'Hoàn thành gia công Grommet'
+                        ? styles.statusDone
+                        : styles.statusWaiting,
                     ]}
                   >
                     {item.status}
